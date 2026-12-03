@@ -1,23 +1,21 @@
 #![warn(clippy::all, clippy::pedantic, clippy::nursery)]
 #![allow(clippy::cast_possible_truncation)]
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use asset_decrypter::{
-    DECRYPTED_ASSET_EXTS, Decrypter, ENCRYPTED_ASSET_EXTS, FileType,
-    HEADER_LENGTH, M4A_EXT, OGG_EXT, PNG_EXT, RPGM_HEADER,
+    DECRYPTED_ASSET_EXTS, Decrypter, ENCRYPTED_ASSET_EXTS, FileType, HEADER_LENGTH, M4A_EXT, OGG_EXT, PNG_EXT,
+    RPGM_HEADER,
 };
 use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::{Value, from_str};
 use std::{
-    fs::{File, create_dir_all, read, read_dir, read_to_string, write},
-    io::Read,
+    collections::HashSet,
+    ffi::OsString,
+    fs::{File, create_dir_all, read_dir, read_to_string, remove_file},
+    io::{self, Read, Write, copy},
     path::{Path, PathBuf},
     time::Instant,
 };
-
-#[cfg(feature = "mimalloc")]
-#[global_allocator]
-static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
 pub enum Engine {
@@ -42,13 +40,7 @@ struct Cli {
     #[arg(short = 'E', long, global = true)]
     engine: Option<Engine>,
     /// Input directory (not recursive), e.g. `www/img/tilesets`
-    #[arg(
-        short,
-        long,
-        default_value = "./",
-        hide_default_value = true,
-        global = true
-    )]
+    #[arg(short, long, default_value = "./", hide_default_value = true, global = true)]
     input_dir: PathBuf,
     /// Output directory (created if missing). Defaults to the input directory, or the file's directory with `--file`
     #[arg(short, long, global = true)]
@@ -56,9 +48,9 @@ struct Cli {
     /// File path (for single file processing or key extraction)
     #[arg(short, long, global = true, conflicts_with = "input_dir")]
     file: Option<PathBuf>,
-    /// Decrypt: overwrite output files that already exist. Without it, existing files are skipped
-    #[arg(long, global = true)]
-    force: bool,
+    /// Overwrite output files that already exist. Without it, existing files are skipped
+    #[arg(long, visible_alias = "force", global = true)]
+    overwrite: bool,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq, Subcommand)]
@@ -81,20 +73,36 @@ enum Command {
     /// .rpgmvm/.m4a_ => .m4a
     Decrypt,
 
-    /// Extracts the key from the `--file` argument. Works on System.json or an encrypted RPG Maker file only
+    /// Extracts the key from the `--file` argument. Works on System.json or an encrypted PNG or OGG file only
     ExtractKey,
 }
 
 /// Returns the `allowed` entry matching `path`'s extension, case-insensitively. Canonical spelling, for matching against the extension constants.
-fn matching_extension(
-    path: &Path,
-    allowed: &[&'static str],
-) -> Option<&'static str> {
+fn matching_extension(path: &Path, allowed: &[&'static str]) -> Option<&'static str> {
     let extension = path.extension()?.to_str()?;
     allowed
         .iter()
         .copied()
         .find(|candidate| candidate.eq_ignore_ascii_case(extension))
+}
+
+/// `name` in lowercase, for matching without case. Unlike [`str::to_lowercase`], a `Σ` lowers the same wherever it is.
+fn fold_case(name: &str) -> String {
+    let mut folded = String::with_capacity(name.len());
+    folded.extend(name.chars().flat_map(char::to_lowercase));
+    folded
+}
+
+/// Creates `output` and fills it with `write`. On failure the partial file is removed, since a leftover would be
+/// skipped as already existing on the next run.
+fn create_with(output: &Path, write: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<()> {
+    let mut output_file = File::create(output)?;
+    if let Err(error) = write(&mut output_file) {
+        drop(output_file);
+        let _ = remove_file(output);
+        return Err(error);
+    }
+    Ok(())
 }
 
 struct Processor<'a> {
@@ -105,7 +113,8 @@ struct Processor<'a> {
     input_dir: &'a Path,
     file: Option<&'a PathBuf>,
     global_key_set: bool,
-    force: bool,
+    overwrite: bool,
+    claimed_outputs: HashSet<OsString>,
 }
 
 impl<'a> Processor<'a> {
@@ -153,82 +162,131 @@ impl<'a> Processor<'a> {
             input_dir: &cli.input_dir,
             file: cli.file.as_ref(),
             global_key_set: cli.key.is_some(),
-            force: cli.force,
+            overwrite: cli.overwrite,
+            claimed_outputs: HashSet::new(),
         })
+    }
+
+    /// Records `output` as written by this run. Two inputs mapping to one output is an error, even with `--overwrite`.
+    fn claim_output(&mut self, output: &Path) -> Result<()> {
+        // Names match without case on every platform, so `Foo.png` and `foo.png` are one file.
+        // Only valid UTF-8 is folded. Lossy conversion would merge different non-UTF-8 names into one key.
+        let key = output.as_os_str().to_str().map_or_else(
+            || output.as_os_str().to_os_string(),
+            |name| OsString::from(fold_case(name)),
+        );
+        if !self.claimed_outputs.insert(key) {
+            bail!(
+                "{} is also produced by another input file in this run.",
+                output.display()
+            );
+        }
+        Ok(())
     }
 
     /// `extension` must be the canonical spelling returned by [`matching_extension`].
     /// Returns `Ok(false)` if skipped because the output already exists.
-    fn process_file(&mut self, file: &Path, extension: &str) -> Result<bool> {
+    fn decrypt_file(&mut self, file: &Path, extension: &str) -> Result<bool> {
+        // Two complete Ogg pages fit in 256 KiB; PNG/M4A need less, and a keyed run needs only 32 bytes.
+        const PREFIX_LENGTH: usize = 256 * 1024;
+
         // `Path::extension` is `Some` only if `Path::file_name` is, and callers only pass paths with an extension.
         let file_name = unsafe { file.file_name().unwrap_unchecked() };
 
-        if self.command == Command::Decrypt {
-            // `extension` comes from `ENCRYPTED_ASSET_EXTS`, so it always has a file type.
-            let file_type = FileType::try_from(extension).unwrap();
-            let output = self
-                .output_dir
-                .join(file_name)
-                .with_extension(file_type.decrypted_extension());
-            if !self.force && output.exists() {
-                return Ok(false);
-            }
-
-            let mut file_data = read(file)?;
-
-            // Without a global key, each file may use its own, so derive it per file
-            if !self.global_key_set {
-                self.decrypter.set_key_from_file(&file_data, file_type)?;
-            }
-
-            let decrypted =
-                self.decrypter.decrypt_in_place(&mut file_data, file_type)?;
-
-            if file_type.check_plain(decrypted).is_err() {
-                bail!(
-                    "Decrypted {file_type} file has invalid signature. Check \
-                     if you supplied correct key in `--key` argument."
-                );
-            }
-
-            write(output, decrypted)?;
-        } else {
-            let file_type = match extension {
-                PNG_EXT => FileType::Png,
-                OGG_EXT => FileType::Ogg,
-                M4A_EXT => FileType::M4a,
-                _ => unreachable!(),
-            };
-            let new_extension = file_type
-                .encrypted_extension(matches!(self.engine, Engine::MZ));
-
-            // Read straight after the header: no copy, no reallocation
-            let mut input = File::open(file)?;
-            let mut output_data = Vec::with_capacity(
-                HEADER_LENGTH + input.metadata()?.len() as usize,
-            );
-            output_data.extend_from_slice(RPGM_HEADER);
-            input.read_to_end(&mut output_data)?;
-
-            self.decrypter.encrypt_in_place(
-                &mut output_data[HEADER_LENGTH..],
-                file_type,
-            )?;
-            write(
-                self.output_dir
-                    .join(file_name)
-                    .with_extension(new_extension),
-                output_data,
-            )?;
+        // `extension` comes from `ENCRYPTED_ASSET_EXTS`, so it always has a file type.
+        let file_type = FileType::try_from(extension).unwrap();
+        let output = self
+            .output_dir
+            .join(file_name)
+            .with_extension(file_type.decrypted_extension());
+        self.claim_output(&output)?;
+        if !self.overwrite && output.exists() {
+            return Ok(false);
         }
+
+        let mut input = File::open(file)?;
+        let mut prefix = if self.global_key_set {
+            let mut buf = Vec::with_capacity(HEADER_LENGTH * 2);
+            Read::by_ref(&mut input)
+                .take((HEADER_LENGTH * 2) as u64)
+                .read_to_end(&mut buf)?;
+            buf
+        } else {
+            let file_len = input.metadata()?.len() as usize;
+            let mut buf = Vec::with_capacity(PREFIX_LENGTH.min(file_len));
+            Read::by_ref(&mut input)
+                .take(PREFIX_LENGTH as u64)
+                .read_to_end(&mut buf)?;
+            self.decrypter.set_key_from_content(&buf, file_type)?;
+            buf
+        };
+
+        let decrypted = self.decrypter.decrypt_in_place(&mut prefix)?;
+
+        // Without `--key` the key is derived from the same header this check reads, so it can only fail with `--key`.
+        if self.global_key_set && file_type.check_plain(decrypted).is_err() {
+            bail!(
+                "Decrypted {file_type} file has invalid signature. Check if you supplied correct key in `--key` \
+                 argument."
+            );
+        }
+
+        // Create first: if creating fails (e.g. read-only output), the existing file is left alone.
+        // No temp file: a run takes about a second on a 500-SLoC tool, and a failed run is simply repeated, so a rename
+        // step is not worth it.
+        create_with(&output, |output_file| {
+            output_file
+                .write_all(decrypted)
+                .and_then(|()| copy(&mut input, output_file).map(|_| ()))
+        })?;
+
+        Ok(true)
+    }
+
+    /// `extension` must be the canonical spelling returned by [`matching_extension`].
+    /// Returns `Ok(false)` if skipped because the output already exists.
+    fn encrypt_file(&mut self, file: &Path, extension: &str) -> Result<bool> {
+        // `Path::extension` is `Some` only if `Path::file_name` is, and callers only pass paths with an extension.
+        let file_name = unsafe { file.file_name().unwrap_unchecked() };
+
+        let file_type = match extension {
+            PNG_EXT => FileType::Png,
+            OGG_EXT => FileType::Ogg,
+            M4A_EXT => FileType::M4a,
+            _ => unreachable!(),
+        };
+        let new_extension = file_type.encrypted_extension(matches!(self.engine, Engine::MZ));
+        let output = self.output_dir.join(file_name).with_extension(new_extension);
+        self.claim_output(&output)?;
+        if !self.overwrite && output.exists() {
+            return Ok(false);
+        }
+
+        let mut input = File::open(file)?;
+        let mut head = [0u8; HEADER_LENGTH];
+        let mut head_len = 0;
+        while head_len < HEADER_LENGTH {
+            let read = input.read(&mut head[head_len..])?;
+            if read == 0 {
+                break;
+            }
+            head_len += read;
+        }
+
+        self.decrypter.encrypt_in_place(&mut head[..head_len])?;
+        create_with(&output, |output_file| {
+            output_file
+                .write_all(RPGM_HEADER)
+                .and_then(|()| output_file.write_all(&head[..head_len]))
+                .and_then(|()| copy(&mut input, output_file).map(|_| ()))
+        })?;
 
         Ok(true)
     }
 
     pub fn extract_key(&mut self) -> Result<()> {
-        let Some(file_path) = self.file else {
-            bail!("--file argument is not specified.");
-        };
+        // `Processor::new` rejects `ExtractKey` without `--file`, and `self.file` is set only from `cli.file`, so it is `Some` here.
+        let file_path = unsafe { self.file.unwrap_unchecked() };
 
         if file_path
             .file_name()
@@ -236,32 +294,32 @@ impl<'a> Processor<'a> {
         {
             let content = read_to_string(file_path)?;
             // Some editors prepend a BOM, which serde_json rejects.
-            let system: Value =
-                from_str(content.trim_start_matches('\u{feff}'))?;
+            let system: Value = from_str(content.trim_start_matches('\u{feff}'))?;
 
-            let Some(key) = system["encryptionKey"].as_str() else {
-                bail!(
-                    "`encryptionKey` not found in System.json. The game is \
-                     probably not encrypted."
-                );
+            let key = match system["encryptionKey"].as_str() {
+                Some("") => bail!("`encryptionKey` is empty in System.json."),
+                Some(key) => key,
+                None => bail!("`encryptionKey` not found in System.json. The game is probably not encrypted."),
             };
 
             println!("Encryption key: {key}");
-        } else if let Some(extension) =
-            matching_extension(file_path, ENCRYPTED_ASSET_EXTS)
-        {
-            let file_data = read(file_path)?;
+        } else if let Some(extension) = matching_extension(file_path, ENCRYPTED_ASSET_EXTS) {
+            // Two complete Ogg pages fit in 256 KiB (a page is at most about 65 KB). A PNG key needs only 45 bytes.
+            const PREFIX_LENGTH: usize = 256 * 1024;
             // `extension` is one of `ENCRYPTED_ASSET_EXTS`, which all have a file type.
-            let key = self.decrypter.set_key_from_file(
-                &file_data,
-                FileType::try_from(extension).unwrap(),
-            )?;
+            let file_type = FileType::try_from(extension).unwrap();
+            // The M4A key is partly guessed, so it may not be the project key.
+            if file_type.is_m4a() {
+                bail!("M4A keys are guessed, so they can't be extracted. Use a PNG or OGG file, or `System.json`.");
+            }
+            let mut prefix = Vec::with_capacity(PREFIX_LENGTH);
+            File::open(file_path)?
+                .take(PREFIX_LENGTH as u64)
+                .read_to_end(&mut prefix)?;
+            let key = self.decrypter.set_key_from_content(&prefix, file_type)?;
             println!("Encryption key: {key}");
         } else {
-            bail!(
-                "Key can be extracted only from `System.json` file or RPG \
-                 Maker encrypted file."
-            );
+            bail!("Key can be extracted only from `System.json` file or RPG Maker encrypted file.");
         }
 
         Ok(())
@@ -278,64 +336,59 @@ impl<'a> Processor<'a> {
             ENCRYPTED_ASSET_EXTS
         };
 
-        if let Some(file) = self.file {
-            let Some(extension) = matching_extension(file, allowed_extensions)
-            else {
+        // Read the input first, so a mistyped path fails without creating an empty output folder
+        let entries: Vec<std::io::Result<PathBuf>> = if let Some(file) = self.file {
+            if matching_extension(file, allowed_extensions).is_none() {
                 bail!("{} has unsupported extension.", file.display());
+            }
+            vec![Ok(file.clone())]
+        } else {
+            read_dir(self.input_dir)?
+                .map(|entry| entry.map(|entry| entry.path()))
+                .collect()
+        };
+        create_dir_all(self.output_dir)?;
+
+        let mut processed: usize = 0;
+        let mut skipped: usize = 0;
+        let mut failed: usize = 0;
+
+        for entry in entries {
+            let path = match entry {
+                Ok(path) => path,
+                Err(error) => {
+                    eprintln!("{}: {error}", self.input_dir.display());
+                    failed += 1;
+                    continue;
+                }
+            };
+            let Some(extension) = matching_extension(&path, allowed_extensions) else {
+                continue;
             };
 
-            create_dir_all(self.output_dir)?;
-            if self
-                .process_file(file, extension)
-                .with_context(|| file.display().to_string())?
-            {
-                println!("Processed 1 file.");
+            // A single broken file shouldn't throw away the rest of the batch.
+            let result = if self.command == Command::Decrypt {
+                self.decrypt_file(&path, extension)
             } else {
-                println!(
-                    "Skipped {}: already exists. Use --force to overwrite.",
-                    file.display()
-                );
-            }
-        } else {
-            // Read the input first, so a mistyped path fails without creating an empty output folder
-            let entries = read_dir(self.input_dir)?;
-            create_dir_all(self.output_dir)?;
-
-            let mut processed: usize = 0;
-            let mut skipped: usize = 0;
-            let mut failed: usize = 0;
-
-            for entry in entries {
-                let path = match entry {
-                    Ok(entry) => entry.path(),
-                    Err(error) => {
-                        eprintln!("{}: {error}", self.input_dir.display());
-                        failed += 1;
-                        continue;
-                    }
-                };
-                let Some(extension) =
-                    matching_extension(&path, allowed_extensions)
-                else {
-                    continue;
-                };
-
-                // A single broken file shouldn't throw away the rest of the batch.
-                match self.process_file(&path, extension) {
-                    Ok(true) => processed += 1,
-                    Ok(false) => skipped += 1,
-                    Err(error) => {
-                        eprintln!("{}: {error:#}", path.display());
-                        failed += 1;
-                    }
+                self.encrypt_file(&path, extension)
+            };
+            match result {
+                Ok(true) => processed += 1,
+                Ok(false) => skipped += 1,
+                Err(error) => {
+                    eprintln!("{}: {error:#}", path.display());
+                    failed += 1;
                 }
             }
+        }
 
-            println!("Processed {processed} file(s), skipped {skipped}.");
+        println!("Processed {processed} file(s), skipped {skipped}.");
+        if skipped > 0 {
+            println!("Use --overwrite to overwrite skipped files.");
+        }
 
-            if failed > 0 {
-                bail!("{failed} file(s) failed to process.");
-            }
+        if failed > 0 {
+            bail!("{failed} file(s) failed to process.");
         }
 
         Ok(())
@@ -352,3 +405,6 @@ fn main() -> Result<()> {
     println!("Elapsed: {:.2}s", start_time.elapsed().as_secs_f32());
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;

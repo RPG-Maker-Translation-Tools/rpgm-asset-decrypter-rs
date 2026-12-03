@@ -1,3 +1,14 @@
+## 6.0.0
+
+- `encrypt` no longer checks the input, so any bytes are encrypted, as in rpgm-asset-decrypter-lib 6.0.0. Before, a file too short or of the wrong type was an error.
+- Removed the `mimalloc` feature. The system allocator is used.
+- Release binaries are no longer compressed with UPX, which some antivirus programs flag.
+- `--force` is renamed to `--overwrite`. `--force` still works as an alias.
+- `extract-key` refuses M4A files, since their key is guessed and can differ from the project key.
+- Two input files whose outputs have the same name, ignoring case, are now an error on every platform. Before, with `--overwrite`, one silently replaced the other, and case was only compared on Windows and macOS.
+- `encrypt` now skips existing output files, as `decrypt` does, unless `--overwrite` is given. Before, it replaced them silently.
+- A failed write during `encrypt` now removes the partial output file.
+
 ## 5.0.0
 
 - **Breaking:** Decrypt now skips files whose output already exists. Add `--force` to overwrite them.
