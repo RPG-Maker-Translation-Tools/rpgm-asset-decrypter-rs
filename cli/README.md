@@ -4,7 +4,7 @@ A CLI tool for decrypting/encrypting RPG Maker MV/MZ audio and image assets.
 
 Supports `rpgmvp`/`png_`, `rpgmvo`/`ogg_`, `rpgmvm`/`m4a_` assets.
 
-Built on [rpgm-asset-decrypter-lib](https://github.com/RPG-Maker-Translation-Tools/rpgm-asset-decrypter-rs).
+Built on [rpgm-asset-decrypter-lib](..).
 
 ## Installation
 
@@ -41,7 +41,7 @@ You need Rust 1.85 or newer.
 ```bash
 git clone https://github.com/RPG-Maker-Translation-Tools/rpgm-asset-decrypter-rs
 cd rpgm-asset-decrypter-rs
-cargo build --release
+cargo build --release -p rpgmasd
 ```
 
 The binary is `target/release/rpgmasd` (`rpgmasd.exe` on Windows).
