@@ -1,50 +1,80 @@
 # rpgm-asset-decrypter-rs
 
-A CLI tool for decrypting/encrypting RPG Maker MV/MZ audio and image assets.
+> [!IMPORTANT] **CLI was permanently moved to a [subdirectory](cli/).**
 
-Supports `rpgmvp`/`png_`, `rpgmvo`/`ogg_`, `rpgmvm`/`m4a_` assets.
+**BLAZINGLY** 🔥 fast and tiny library for decrypting and encrypting RPG Maker MV/MZ `rpgmvp`/`png_`, `rpgmvo`/`ogg_` and `rpgmvm`/`m4a_` assets.
 
-Built on [rpgm-asset-decrypter-lib](https://github.com/RPG-Maker-Translation-Tools/rpgm-asset-decrypter-lib).
+A Rust rewrite of Petschko's [RPG-Maker-MV-Decrypter](https://gitlab.com/Petschko/RPG-Maker-MV-Decrypter). Unlike it, this crate also extracts the key from `ogg_` and `m4a_` files and works in `no_std` environments.
+
+And since it's implemented in Rust 🦀🦀🦀, it's also very tiny, clean, and performant.
+
+Used in the [rpgm-asset-decrypter-rs](cli/) CLI.
+
+Ports:
+
+- [C API](capi/README.md) ([C17 example](capi/README.md#getting-started)).
+- [WASM](wasm/README.md) ([browser and Node.js examples](wasm/README.md#getting-started)).
+- [Python](python/README.md) ([Python 3.10 example](python/README.md#getting-started)).
 
 ## Installation
 
-Binaries are in **Releases**. They require **[x86-64-v2](https://en.wikipedia.org/wiki/X86-64#Microarchitecture_levels)** support.
+Requires Rust 1.85 or newer.
+
+```bash
+cargo add rpgm-asset-decrypter-lib
+```
 
 ## Usage
 
-```bash
-# Decrypt all files in a directory. No key needed: it is extracted from the files
-# Not recursive: point `-i` at the directory holding the assets, and repeat for each subdirectory
-# Files whose output already exists are skipped. Add `--overwrite` (or `--force`) to replace them
-rpgmasd decrypt -i "./rpg-maker-mv-game/www/img/tilesets"
+### Recover a PNG without a project key
 
-# Decrypt a single file. Output goes next to it, unless `--output-dir` is set
-rpgmasd decrypt --file image.rpgmvp
-rpgmasd decrypt --file audio.rpgmvo
-rpgmasd decrypt --file audio.m4a_
+The encrypted extension identifies the asset type. The returned slice starts after the 16-byte RPG Maker header.
 
-# Extract the encryption key from an encrypted PNG or OGG file, or from `System.json`
-rpgmasd extract-key --file image.rpgmvp
+```rust no_run
+use rpgm_asset_decrypter_lib::{decrypt_in_place, FileType};
+use std::fs::{read, write};
 
-# `encrypt` command requires `--engine` and `--key` arguments. It skips existing output files unless `--overwrite` is given
-rpgmasd encrypt --engine mv --key d41d8cd98f00b204e9800998ecf8427e -i "./images"
+# fn main() {
+let mut buf = read("./image.rpgmvp").unwrap();
+let kind = FileType::try_from(".rpgmvp").unwrap();
+let decrypted = decrypt_in_place(&mut buf, kind).unwrap();
+
+write("./image.png", decrypted).unwrap();
+# }
 ```
 
-## GUI
+### Encrypt an edited image for the game
 
-[rpgmdec](https://github.com/RPG-Maker-Translation-Tools/rpgmdec) provides the same asset decryption and encryption as `rpgmasd` in a GUI, and also handles archives.
+Use `encryptionKey` from the game's `System.json`. The example uses `DEFAULT_KEY` for a project with an empty key. The allocating `encrypt` method writes a complete asset including its header.
 
-## Building
+```rust no_run
+# #[cfg(feature = "alloc")]
+# {
+use rpgm_asset_decrypter_lib::{Decrypter, DEFAULT_KEY};
+use std::fs::{read, write};
 
-You need Rust `1.85`.
+let mut decrypter = Decrypter::new();
+decrypter.set_key_from_str(DEFAULT_KEY).unwrap();
 
-```bash
-git clone https://github.com/RPG-Maker-Translation-Tools/rpgm-asset-decrypter-rs
-cd rpgm-asset-decrypter-rs
-cargo build --release
+let buf = read("./image.png").unwrap();
+let encrypted = decrypter.encrypt(&buf).unwrap();
+
+write("./edited.rpgmvp", encrypted).unwrap();
+# }
 ```
 
-The binary is `target/release/rpgmasd` (`rpgmasd.exe` on Windows).
+A known key can also decrypt other files from the same project. Check the result because a wrong key can produce garbage. For exact M4A recovery, use the project key or derive it from a PNG or Ogg file from the same game. M4A key recovery guesses bytes 8 through 15.
+
+To derive a key with `set_key_from_content`, supply 32 bytes for PNG, the first two complete pages for Ogg, or the box after `ftyp` for M4A. Validate the whole encrypted file with `validate_content` if the type is uncertain.
+
+For other operations, see the [Rust API reference](https://docs.rs/rpgm-asset-decrypter-lib/).
+
+## Features
+
+- `default` - enables `std`. Disable default features for `no_std`.
+- `alloc` - enables the `Vec`-returning `encrypt`/`decrypt` functions and methods (implied by `std`).
+- `std` - implies `alloc`; adds the `TryFrom<&OsStr>` conversion for `FileType`.
+- `serde` - serialization for `Error`.
 
 ## Support
 

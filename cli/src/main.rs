@@ -1,4 +1,3 @@
-#![warn(clippy::all, clippy::pedantic, clippy::nursery)]
 #![allow(clippy::cast_possible_truncation)]
 
 use anyhow::{Result, bail};

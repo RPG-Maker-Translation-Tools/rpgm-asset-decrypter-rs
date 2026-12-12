@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Convert an encrypted PNG</title>
+<label>Encrypted PNG <input type="file" accept=".rpgmvp,.png_" disabled></label>
+<output>Loading…</output>
+<p><a download="image.png">Save PNG</a></p>
+<p><a download="converted.rpgmvp">Save for a project with an empty key</a></p>
+<script type="module">
+import init, { validateContent, decryptAsset, FileType, Decrypter, defaultKey } from "../pkg/rpgmasd_wasm.js";
+
+const picker = document.querySelector("input");
+const status = document.querySelector("output");
+const [png, converted] = document.querySelectorAll("a");
+await init();
+status.value = "Ready";
+picker.disabled = false;
+picker.onchange = async () => {
+    for (const link of [png, converted]) {
+        if (link.href) URL.revokeObjectURL(link.href);
+        link.removeAttribute("href");
+    }
+    if (!picker.files.length) return;
+    picker.disabled = true;
+    try {
+        const bytes = new Uint8Array(await picker.files[0].arrayBuffer());
+        validateContent(bytes, FileType.Png);
+        const plain = decryptAsset(bytes, FileType.Png);
+        const project = new Decrypter();
+        project.setKeyFromStr(defaultKey());
+        const asset = project.encrypt(plain);
+        project.free();
+        png.href = URL.createObjectURL(new Blob([plain], { type: "image/png" }));
+        converted.href = URL.createObjectURL(new Blob([asset]));
+        status.value = plain.length + " PNG bytes";
+    } catch (error) {
+        status.value = String(error);
+    } finally {
+        picker.disabled = false;
+    }
+};
+</script>
+</html>

@@ -1,0 +1,41 @@
+[package]
+name = "rpgmasd-wasm"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation = "https://github.com/RPG-Maker-Translation-Tools/rpgm-asset-decrypter-rs/tree/main/wasm"
+keywords = ["rpgmaker", "wasm", "decrypt", "encrypt", "assets"]
+publish = false
+
+[package.metadata.wasm-pack.profile.release]
+wasm-opt = [
+    "-O3",
+    "--converge",
+    "--low-memory-unused",
+    "--strip-producers",
+    "--enable-bulk-memory",
+    "--enable-nontrapping-float-to-int",
+    "--enable-sign-ext",
+    "--enable-mutable-globals",
+    "--enable-multivalue",
+    "--enable-reference-types",
+]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+rpgm-asset-decrypter-lib = { path = "..", default-features = false }
+wasm-bindgen = "0.2.130"
+
+[dev-dependencies]
+js-sys = "0.3.107"
+wasm-bindgen-test = "0.3.80"
+
+[lints]
+workspace = true

@@ -1,0 +1,27 @@
+[package]
+name = "rpgm-asset-decrypter-lib-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[[bin]]
+name = "decrypt"
+path = "fuzz_targets/decrypt.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "capi"
+path = "fuzz_targets/capi.rs"
+test = false
+doc = false
+bench = false
+
+[dependencies]
+afl = "0.19.2"
+rpgm-asset-decrypter-lib = { path = "..", features = ["alloc", "std"] }
+rpgmasd-capi = { path = "../capi", features = ["std", "capi"] }
+
+[lints]
+workspace = true

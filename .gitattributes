@@ -1,0 +1,2 @@
+capi/**/*.c linguist-vendored
+capi/**/*.h linguist-vendored

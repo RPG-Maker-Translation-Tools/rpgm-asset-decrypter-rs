@@ -1,0 +1,12 @@
+# Tokens the decryption code compares against. Both targets take a raw encrypted file.
+rpgm_header="RPGMV\x00\x00\x00\x00\x03\x01\x00\x00\x00\x00\x00"
+png_signature="\x89PNG\x0d\x0a\x1a\x0a\x00\x00\x00\x0dIHDR"
+ogg_magic="OggS"
+ftyp="ftyp"
+m4a_brand="M4A "
+isom_brand="isom"
+free_box="\x00\x00\x00\x08free"
+moov="moov"
+mdat="mdat"
+zero_word="\x00\x00\x00\x00"
+default_key="d41d8cd98f00b204e9800998ecf8427e"

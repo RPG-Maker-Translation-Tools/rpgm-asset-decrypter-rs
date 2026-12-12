@@ -1,20 +1,82 @@
 [package]
-name = "rpgmasd"
-version = "6.0.0"
+name = "rpgm-asset-decrypter-lib"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description.workspace = true
+documentation = "https://docs.rs/rpgm-asset-decrypter-lib"
+readme = "README.md"
+repository.workspace = true
+homepage.workspace = true
+license.workspace = true
+keywords = ["rpgmaker", "assets", "decrypt", "encrypt", "mv"]
+categories = ["encoding", "game-development"]
+exclude = [
+    "/.github",
+    "/.gitignore",
+    "/.gitattributes",
+    "/tests",
+    "/docs",
+    "/CHANGELOG.md",
+    "/rustfmt.toml",
+]
+
+[workspace]
+members = [".", "capi", "cli", "fuzz", "python", "wasm"]
+resolver = "3"
+
+[workspace.package]
+version = "6.1.0"
 edition = "2024"
 rust-version = "1.85.0"
+authors = ["savannstm <savannstm@gmail.com>"]
+description = "A library for decrypting/encrypting RPG Maker MV/MZ audio and image assets."
 license = "WTFPL"
-description = "Command-line tool for decrypting and encrypting RPG Maker MV/MZ audio and image assets."
 repository = "https://github.com/RPG-Maker-Translation-Tools/rpgm-asset-decrypter-rs"
+homepage = "https://crates.io/crates/rpgm-asset-decrypter-lib"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+nursery = { level = "warn", priority = -1 }
+
+[features]
+default = ["std"]
+# The Vec-returning `encrypt`/`decrypt` API. Pulls in `alloc`.
+alloc = []
+std = ["alloc", "serde?/std"]
+serde = ["dep:serde"]
 
 [dependencies]
-anyhow = "1.0.105"
-asset-decrypter = { package = "rpgm-asset-decrypter-lib", version = "6.0.0" }
-clap = { version = "4.6.10", features = ["derive"] }
-serde_json = "1.0.154"
+serde = { version = "1.0.230", default-features = false, features = [
+    "derive",
+], optional = true }
+
+[dev-dependencies]
+proptest = "1.12.0"
+serde_json = "1.0.157"
+
+# The `no_std` C build needs abort-on-panic, and the panic handler in capi/src/lib.rs aborts anyway.
+[profile.dev]
+panic = "abort"
 
 [profile.release]
 panic = "abort"
+
+[profile.python-dev]
+inherits = "dev"
+panic = "unwind"
+
+[profile.python-dist]
+inherits = "release"
+panic = "unwind"
+
+# Distributed C libraries: release with `-O2 -g` equivalents (`opt-level = 2`, full debug info).
+[profile.dist]
+inherits = "release"
+opt-level = 2
+debug = 2
 
 [profile.opt]
 inherits = "release"
@@ -30,3 +92,6 @@ lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = "symbols"
+
+[lints]
+workspace = true

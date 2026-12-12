@@ -1,169 +1,81 @@
 name: Release
 
 on:
-  push:
-    branches: [main]
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
 
-env:
-  BIN: rpgmasd
-  RUST_TOOLCHAIN: '1.100.0'
-  CARGO_ABOUT_TAG: '0.9.3'
-  RUSTFLAGS_COMMON: >-
-    -Ctarget-cpu=x86-64-v2
-    -Cllvm-args=-unroll-threshold=750
+permissions:
+  contents: read
 
 jobs:
-  # Only a commit whose message contains "Release vX.Y.Z" gets a release; other pushes skip the build and release.
-  version:
-    if: contains(github.event.head_commit.message, 'Release v')
-    runs-on: ubuntu-latest
+  release:
+    # `branches` also matches a pull request from a fork's `main`, so require a push.
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_repository.id == github.event.repository.id &&
+      github.event.workflow_run.head_branch == github.event.repository.default_branch &&
+      startsWith(github.event.workflow_run.head_commit.message, 'Release v')
+    runs-on: ubuntu-24.04
     permissions:
-      contents: read
-    outputs:
-      tag: ${{ steps.tag.outputs.tag }}
+      contents: write
+      actions: read
     steps:
       - uses: actions/checkout@v7
         with:
+          ref: ${{ github.event.workflow_run.head_sha }}
           persist-credentials: false
-      - id: tag
-        env:
-          MESSAGE: ${{ github.event.head_commit.message }}
-        run: |
-          if [[ ! "$MESSAGE" =~ Release\ (v[0-9]+\.[0-9]+\.[0-9]+) ]]; then
-            echo "no 'Release vX.Y.Z' in the commit message"
-            exit 1
-          fi
-          TAG="${BASH_REMATCH[1]}"
-          VERSION=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
-          [ "$TAG" = "v$VERSION" ] || { echo "Release tag $TAG does not match Cargo.toml version $VERSION"; exit 1; }
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-
-  build:
-    needs: version
-    permissions:
-      contents: read
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-24.04
-            target: x86_64-unknown-linux-gnu
-            ext: tar.xz
-            about: x86_64-unknown-linux-musl
-            about_sha256: 3ad1e94ea1e63d69d1961f4fb15ccbbe9575d906111f96d2cb4dce6df48f71b4
-            rustflags: -Clinker=clang-20 -Clinker-features=-lld -Clink-arg=-fuse-ld=lld
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            ext: 7z
-            about: x86_64-pc-windows-msvc
-            about_sha256: 9e2942533ef1c592c4a70bdb384cae1550a3f5fc9ae40379b6662e3d2f16fe02
-            rustflags: -Ctarget-feature=+crt-static
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v7 # v7
-        with:
-          persist-credentials: false
-
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
-
-      - name: Cache Rust
-        uses: Swatinem/rust-cache@v2
-
-      - name: Install Clang (Linux)
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y clang-20 lld-20
-
-      - name: Install verified packaging tools
-        shell: bash
+          sparse-checkout: Cargo.toml
+          sparse-checkout-cone-mode: false
+      - name: Create tag and release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          MESSAGE: ${{ github.event.workflow_run.head_commit.message }}
+          SHA: ${{ github.event.workflow_run.head_sha }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
         run: |
-          # Keep third-party tools and their license files outside the checkout.
-          cd "$(mktemp -d)"
-          about_asset="cargo-about-$CARGO_ABOUT_TAG-${{ matrix.about }}.tar.gz"
-          gh release download "$CARGO_ABOUT_TAG" -R EmbarkStudios/cargo-about -p "$about_asset"
-          printf '%s  %s\n' '${{ matrix.about_sha256 }}' "$about_asset" | sha256sum -c -
+          VERSION=$(python3 -c 'import tomllib; data = tomllib.load(open("Cargo.toml", "rb")); print(data["workspace"]["package"]["version"])')
+          SUBJECT=${MESSAGE%%$'\n'*}
+          [[ "$SUBJECT" == "Release v$VERSION" ]] || { echo "Expected release subject Release v$VERSION"; exit 1; }
+          TAG="v$VERSION"
+          cat > notes.md <<'EOF'
+          Prebuilt libraries are attached. Start with the README of the part you use:
 
-          mkdir about
-          tar -xzf "$about_asset" -C about --strip-components=1
-          if [ "$RUNNER_OS" = Windows ]; then
-            cygpath -w "$PWD/about" >> "$GITHUB_PATH"
-          else
-            printf '%s\n' "$PWD/about" >> "$GITHUB_PATH"
-          fi
+          - C library: [capi/README.md](https://github.com/@REPO@/blob/@TAG@/capi/README.md)
+          - WASM: [wasm/README.md](https://github.com/@REPO@/blob/@TAG@/wasm/README.md)
+          - Python: [python/README.md](https://github.com/@REPO@/blob/@TAG@/python/README.md)
+          - Rust crate: [README.md](https://github.com/@REPO@/blob/@TAG@/README.md)
 
-      - name: Test
-        run: cargo test --locked
+          | Archive | Contents |
+          | --- | --- |
+          | `rpgmasd-x86_64-unknown-linux-gnu-std.tar.gz` | Linux x86_64 C library with `std`: `librpgmasd.so`, `librpgmasd.a`, `include/rpgmasd/rpgmasd.h` |
+          | `rpgmasd-x86_64-unknown-linux-gnu-nostd.tar.gz` | The same C library without `std` |
+          | `rpgmasd-x86_64-pc-windows-msvc-std.tar.gz` | Windows x86_64 C library with `std`: `rpgmasd.dll`, `rpgmasd.dll.lib` (import library), `rpgmasd.lib` (static), `rpgmasd.pdb`, header |
+          | `rpgmasd-x86_64-pc-windows-msvc-nostd.tar.gz` | The same Windows C library without `std` |
+          | `rpgmasd-wasm.tar.gz` | WASM package, `--target web` |
+          | `rpgmasd-*-cp310-abi3-*.whl` | CPython 3.10+ wheels for Windows and Linux x86-64 (standard GIL builds) |
+          | `rpgmasd-*.tar.gz` | Python source distribution |
+          | `rpgmasd-cli-x86_64-unknown-linux-gnu.tar.xz` | `rpgmasd` command-line tool for Linux x86_64 |
+          | `rpgmasd-cli-x86_64-pc-windows-msvc.7z` | `rpgmasd` command-line tool for Windows x86_64 |
 
-      - name: Build
-        env:
-          RUSTFLAGS: ${{ env.RUSTFLAGS_COMMON }} ${{ matrix.rustflags }}
-        run: cargo build --locked --profile size --target ${{ matrix.target }}
-
-      - name: Package (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          mkdir dist
-          cp target/${{ matrix.target }}/size/$BIN LICENSE.md dist/
-          cargo about generate --locked --target ${{ matrix.target }} about.hbs -o dist/THIRD-PARTY-NOTICE.md
-          tar -cJf $BIN.tar.xz -C dist $BIN LICENSE.md THIRD-PARTY-NOTICE.md
-
-      - name: Package (Windows)
-        if: runner.os == 'Windows'
-        shell: bash
-        run: |
-          mkdir dist
-          cp target/${{ matrix.target }}/size/$BIN.exe LICENSE.md dist/
-          cargo about generate --locked --target ${{ matrix.target }} about.hbs -o dist/THIRD-PARTY-NOTICE.md
-          cd dist
-          7z a -t7z -m0=lzma2 -mx=9 ../$BIN.7z $BIN.exe LICENSE.md THIRD-PARTY-NOTICE.md
-
-      - name: Upload artifact
-        uses: actions/upload-artifact@v7
-        with:
-          name: ${{ matrix.os }}
-          path: ${{ env.BIN }}.${{ matrix.ext }}
-          if-no-files-found: error
-          retention-days: 30
-
-  # Separate job: matrix legs creating the same release concurrently would race.
-  release:
-    needs: [version, build]
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    env:
-      TAG: ${{ needs.version.outputs.tag }}
-      GH_TOKEN: ${{ github.token }}
-      GH_REPO: ${{ github.repository }}
-    steps:
-      - uses: actions/download-artifact@v8
-        with:
-          path: dist
-          merge-multiple: true
-
-      - name: Release
-        run: |
-          (cd dist && sha256sum * > SHA256SUMS.txt)
-          cat > "$RUNNER_TEMP/notes.md" <<EOF
-          ## Requirements
-
-          - x86-64-v2 baseline (SSE4.2, SSSE3, POPCNT, CMPXCHG16B)
-
-          ## Downloads
-
-          - Windows (x86-64): $BIN.7z
-          - Linux (x86-64): $BIN.tar.xz
-
-          Only Windows and Linux (x86-64) builds are published for this release.
-
-          Windows builds are statically linked against the C runtime and need no redistributables.
-          Linux builds need glibc 2.39 or newer.
-          SHA-256 checksums are in SHA256SUMS.txt.
-
-          All changes can be seen in the [CHANGELOG.md](https://github.com/$GH_REPO/blob/$TAG/CHANGELOG.md).
+          Each distribution includes the license. `SHA256SUMS.txt` lists the SHA-256 of each artifact. All changes: [CHANGELOG.md](https://github.com/@REPO@/blob/@TAG@/CHANGELOG.md)
           EOF
-          gh release create "$TAG" dist/* --target "$GITHUB_SHA" --notes-file "$RUNNER_TEMP/notes.md"
+          sed -i "s|@REPO@|$GH_REPO|g; s|@TAG@|$TAG|g" notes.md
+          # The `dist-*` archives are built by the CI run that passed.
+          gh run download "$RUN_ID" --pattern 'dist-*' --dir dist
+          mkdir -p assets
+          python3 - <<'PY'
+          from pathlib import Path
+          import shutil
+          for path in Path("dist").rglob("*"):
+              if path.is_file() and (path.name.endswith((".tar.gz", ".tar.xz", ".7z")) or path.suffix == ".whl"):
+                  shutil.move(path, Path("assets") / path.name)
+          PY
+          (cd assets && sha256sum *.tar.gz *.tar.xz *.7z *.whl > SHA256SUMS.txt)
+          archives=(assets/*.tar.gz)
+          wheels=(assets/*.whl)
+          clis=(assets/rpgmasd-cli-*)
+          [[ "${#archives[@]}" -eq 6 && "${#wheels[@]}" -eq 2 && "${#clis[@]}" -eq 2 && -f "${archives[0]}" && -f "${wheels[0]}" ]]
+          gh release create "$TAG" --target "$SHA" --notes-file notes.md assets/*

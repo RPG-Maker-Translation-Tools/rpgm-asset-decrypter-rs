@@ -71,7 +71,7 @@ fn write_plain_png(dir: &TempDir, name: &str) -> PathBuf {
 
 fn run(args: &[&dyn AsRef<OsStr>]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_rpgmasd"))
-        .args(args.iter().map(|arg| arg.as_ref()))
+        .args(args.iter().map(std::convert::AsRef::as_ref))
         .output()
         .unwrap()
 }

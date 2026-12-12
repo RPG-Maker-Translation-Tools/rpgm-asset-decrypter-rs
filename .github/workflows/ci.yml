@@ -1,0 +1,574 @@
+name: CI
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 3 * * 1,4"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  NIGHTLY: nightly-2026-12-05
+  CARGO_TERM_COLOR: always
+
+jobs:
+  python-wheels:
+    name: Python wheel (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.10'
+      - uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: stable
+      - name: Type-check the Python example
+        shell: bash
+        run: |
+          python -m pip install mypy
+          MYPYPATH=python/bindings python -m mypy python/examples/basic.py --cache-dir target/mypy
+      - uses: PyO3/maturin-action@v1
+        with:
+          command: build
+          args: --manifest-path python/Cargo.toml --profile python-dist --locked --out target/python-dist
+          target: x86_64
+          manylinux: '2014'
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist-python-${{ runner.os }}
+          path: target/python-dist/*.whl
+          if-no-files-found: error
+
+  python-test:
+    name: Python ${{ matrix.python }} (${{ matrix.os }})
+    needs: python-wheels
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+        python: ['3.10', '3.11', '3.12', '3.13', '3.14', '3.15']
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+      - uses: actions/download-artifact@v8
+        with:
+          name: dist-python-${{ runner.os }}
+          path: target/python-dist
+      - name: Install wheel and test public API
+        shell: bash
+        run: |
+          python -m pip install target/python-dist/*.whl
+          python python/examples/basic.py fuzz/seeds/asset.png_ target/image.png target/converted.rpgmvp
+          python -m unittest discover -s python/tests -v
+
+  python-source:
+    name: Python MSRV and source distribution
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.10'
+      - uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: '1.85'
+      - run: cargo check --locked -p rpgmasd-python --lib
+      - run: python -m pip install 'maturin>=1.16,<2'
+      - run: maturin sdist --manifest-path python/Cargo.toml --out target/python-source
+      - name: Rebuild outside checkout and test
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/python-source"
+          tar -xzf target/python-source/*.tar.gz -C "$RUNNER_TEMP/python-source"
+          cd "$RUNNER_TEMP/python-source"/*
+          python -m pip install .
+          cd "$RUNNER_TEMP"
+          python -m unittest discover -s "$GITHUB_WORKSPACE/python/tests" -v
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist-python-source
+          path: target/python-source/*.tar.gz
+          if-no-files-found: error
+
+  lint:
+    name: Formatting and clippy
+    timeout-minutes: 20
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Release version matches Cargo.toml
+        if: github.event_name == 'push' && startsWith(github.event.head_commit.message, 'Release v')
+        env:
+          MESSAGE: ${{ github.event.head_commit.message }}
+        run: |
+          VERSION=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
+          SUBJECT=${MESSAGE%%$'\n'*}
+          [[ "$SUBJECT" == "Release v$VERSION" ]] || { echo "Expected release subject Release v$VERSION"; exit 1; }
+      - uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.10'
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+      - run: cargo package --locked -p rpgm-asset-decrypter-lib
+
+  test:
+    name: Test (${{ matrix.os }}, ${{ matrix.package }})
+    timeout-minutes: 45
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+        package: [rpgm-asset-decrypter-lib, rpgmasd-capi, rpgmasd-wasm, rpgmasd]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --no-fail-fast --locked -p ${{ matrix.package }}
+      - run: cargo test --no-fail-fast --locked --all-features -p ${{ matrix.package }}
+
+  features:
+    name: Feature builds
+    timeout-minutes: 30
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: stable
+          targets: thumbv7m-none-eabi
+      - uses: Swatinem/rust-cache@v2
+      - name: no_std
+        run: cargo check --locked --all-targets -p rpgm-asset-decrypter-lib --no-default-features
+      # A target without `std`: on the host, a dependency that pulls it in goes unnoticed.
+      - name: serde without std
+        run: cargo check --locked -p rpgm-asset-decrypter-lib --no-default-features --features serde --target thumbv7m-none-eabi
+      - run: cargo build --locked -p rpgmasd-capi --lib --no-default-features --target thumbv7m-none-eabi
+      - name: alloc
+        run: cargo check --locked --all-targets -p rpgm-asset-decrypter-lib --no-default-features --features alloc
+      - name: C library without std
+        run: cargo build --locked -p rpgmasd-capi --no-default-features
+
+  msrv:
+    name: MSRV (1.85)
+    timeout-minutes: 30
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: '1.85'
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check --locked -p rpgm-asset-decrypter-lib -p rpgmasd-capi --lib --all-features
+      - run: cargo check --locked -p rpgm-asset-decrypter-lib --lib --no-default-features
+      - run: cargo check --locked -p rpgmasd-capi --lib --no-default-features
+      - run: cargo check --locked -p rpgmasd-wasm --lib --target wasm32-unknown-unknown
+
+  miri:
+    name: Miri
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      # Fixture tests read files from the source tree, which Miri's isolation forbids.
+      MIRIFLAGS: -Zmiri-disable-isolation
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: ${{ env.NIGHTLY }}
+          components: miri
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo miri setup
+      - run: cargo miri test --no-fail-fast --locked --tests --all-features -p rpgm-asset-decrypter-lib -p rpgmasd-capi
+
+  asan:
+    name: AddressSanitizer
+    timeout-minutes: 60
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: ${{ env.NIGHTLY }}
+          components: rust-src
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cbindgen
+      - run: sudo apt-get update && sudo apt-get install -y clang
+      # `-Zbuild-std` needs an explicit `--target`, which also keeps the sanitizer flags off build scripts and proc macros.
+      - name: Test under AddressSanitizer
+        env:
+          RUSTFLAGS: -Zsanitizer=address
+          # `-Zbuild-std` rebuilds std under the dev profile, which is `panic = "abort"`, and the test harness needs unwinding.
+          CARGO_PROFILE_DEV_PANIC: unwind
+        run: cargo test --no-fail-fast -Zbuild-std --locked --target x86_64-unknown-linux-gnu --tests --all-features -p rpgm-asset-decrypter-lib -p rpgmasd-capi
+      - name: C test under AddressSanitizer
+        env:
+          RUSTFLAGS: -Zsanitizer=address
+        run: |
+          cargo build -Zbuild-std --locked --target x86_64-unknown-linux-gnu --all-features -p rpgmasd-capi
+          mkdir -p target/capi/rpgmasd
+          cbindgen --config capi/cbindgen.toml --crate rpgmasd-capi --output target/capi/rpgmasd/rpgmasd.h
+          clang -std=c11 -Wall -Wextra -Werror -fsanitize=address -Itarget/capi capi/tests/c_api.c target/x86_64-unknown-linux-gnu/debug/librpgmasd.a -lpthread -ldl -lm -o target/capi/c_api_asan
+          target/capi/c_api_asan
+          cargo build -Zbuild-std=core --locked --target x86_64-unknown-linux-gnu --no-default-features -p rpgmasd-capi --target-dir target/nostd-asan
+          clang -std=c11 -Wall -Wextra -Werror -fsanitize=address -Itarget/capi capi/tests/c_api.c target/nostd-asan/x86_64-unknown-linux-gnu/debug/librpgmasd.a -o target/capi/c_api_nostd_asan
+          target/capi/c_api_nostd_asan
+
+  c-api:
+    name: C API test
+    timeout-minutes: 30
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-c
+      - name: C test against the installed library
+        run: |
+          PREFIX="$RUNNER_TEMP/capi-install"
+          cargo cinstall --locked -p rpgmasd-capi --prefix="$PREFIX" --libdir="$PREFIX/lib"
+          export PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig"
+          mkdir -p target/capi
+          cc -std=c11 -Wall -Wextra -Werror $(pkg-config --cflags rpgmasd) capi/tests/c_api.c $(pkg-config --libs rpgmasd) -o target/capi/c_api
+          LD_LIBRARY_PATH="$PREFIX/lib" target/capi/c_api
+      - name: C test against the std static library
+        run: |
+          cargo build --locked -p rpgmasd-capi
+          export PKG_CONFIG_PATH="$RUNNER_TEMP/capi-install/lib/pkgconfig"
+          cc -std=c11 -Wall -Wextra -Werror $(pkg-config --cflags rpgmasd) capi/tests/c_api.c target/debug/librpgmasd.a -lpthread -ldl -lm -o target/capi/c_api_static
+          cc -std=c17 -Wall -Wextra -Werror $(pkg-config --cflags rpgmasd) capi/examples/basic.c target/debug/librpgmasd.a -lpthread -ldl -lm -o target/basic
+          target/basic fuzz/seeds/asset.png_ target/image.png target/converted.rpgmvp
+          target/capi/c_api_static
+      - name: C test against the library without std
+        run: |
+          cargo build --locked -p rpgmasd-capi --no-default-features --target-dir target/nostd
+          export PKG_CONFIG_PATH="$RUNNER_TEMP/capi-install/lib/pkgconfig"
+          cc -std=c11 -Wall -Wextra -Werror $(pkg-config --cflags rpgmasd) capi/tests/c_api.c target/nostd/debug/librpgmasd.a -o target/capi/c_api_nostd
+          target/capi/c_api_nostd
+
+  wasm:
+    name: WASM tests
+    timeout-minutes: 30
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: stable
+          targets: wasm32-unknown-unknown
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-pack
+      - run: cargo clippy --locked -p rpgmasd-wasm --target wasm32-unknown-unknown --all-targets --all-features -- -D warnings
+      # wasm-pack exits 0 even when no test runs, so require at least one passing test.
+      - name: Node.js tests
+        shell: bash
+        run: |
+          wasm-pack test --node wasm --locked --all-features 2>&1 | tee node.log
+          grep -Eq 'test result: ok\. [1-9][0-9]* passed' node.log
+      - name: Chrome tests
+        shell: bash
+        run: |
+          wasm-pack test --headless --chrome wasm --locked --all-features 2>&1 | tee chrome.log
+          grep -Eq 'test result: ok\. [1-9][0-9]* passed' chrome.log
+      - name: JavaScript package smoke test
+        run: |
+          wasm-pack build --release --target nodejs --out-dir pkg-node wasm --locked
+          node wasm/tests/node.mjs
+      - name: Run Node.js example
+        run: |
+          node wasm/examples/node.mjs fuzz/seeds/asset.png_ target/image.png target/converted.rpgmvp
+      # The README's build command; only a release build runs `wasm-opt` with the flags in `wasm/Cargo.toml`.
+      - name: Release build
+        run: wasm-pack build --release --target web wasm --locked
+      - name: Load browser example
+        run: |
+          python3 -m http.server 8765 --bind 127.0.0.1 --directory wasm &
+          server=$!
+          trap 'kill "$server"' EXIT
+          curl --retry 5 --retry-connrefused -fsS http://127.0.0.1:8765/examples/ -o /dev/null
+          google-chrome --headless --virtual-time-budget=10000 --dump-dom http://127.0.0.1:8765/examples/ > example.html
+          grep -F '<output>Ready</output>' example.html
+      - name: Package the WASM build
+        run: |
+          cp LICENSE.md wasm/pkg/
+          rm -f wasm/pkg/.gitignore
+          tar -czf rpgmasd-wasm.tar.gz -C wasm/pkg .
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist-wasm
+          path: rpgmasd-wasm.tar.gz
+          if-no-files-found: error
+
+  dist:
+    name: C library (${{ matrix.target }})
+    timeout-minutes: 30
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            variant: std
+            flags: ""
+            libs: librpgmasd.so librpgmasd.a
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            variant: nostd
+            flags: --no-default-features
+            libs: librpgmasd.so librpgmasd.a
+          - os: windows-2025
+            target: x86_64-pc-windows-msvc
+            variant: std
+            flags: ""
+            libs: rpgmasd.dll rpgmasd.dll.lib rpgmasd.lib rpgmasd.pdb
+          - os: windows-2025
+            target: x86_64-pc-windows-msvc
+            variant: nostd
+            flags: --no-default-features
+            libs: rpgmasd.dll rpgmasd.dll.lib rpgmasd.lib rpgmasd.pdb
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cbindgen
+      - run: cargo build --locked --profile dist -p rpgmasd-capi ${{ matrix.flags }}
+      - name: Package
+        shell: bash
+        run: |
+          mkdir -p stage/include/rpgmasd stage/lib
+          cbindgen --config capi/cbindgen.toml --crate rpgmasd-capi --output stage/include/rpgmasd/rpgmasd.h
+          for lib in ${{ matrix.libs }}; do cp "target/dist/$lib" stage/lib/; done
+          cp LICENSE.md stage/
+          tar -czf "rpgmasd-${{ matrix.target }}-${{ matrix.variant }}.tar.gz" -C stage .
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist-${{ matrix.target }}-${{ matrix.variant }}
+          path: rpgmasd-${{ matrix.target }}-${{ matrix.variant }}.tar.gz
+          if-no-files-found: error
+
+  cli-dist:
+    name: CLI (${{ matrix.target }})
+    timeout-minutes: 45
+    runs-on: ${{ matrix.os }}
+    env:
+      CARGO_ABOUT_TAG: '0.9.3'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            ext: tar.xz
+            about: x86_64-unknown-linux-musl
+            about_sha256: 3ad1e94ea1e63d69d1961f4fb15ccbbe9575d906111f96d2cb4dce6df48f71b4
+            rustflags: -Clinker=clang-20 -Clinker-features=-lld -Clink-arg=-fuse-ld=lld
+          - os: windows-2025
+            target: x86_64-pc-windows-msvc
+            ext: 7z
+            about: x86_64-pc-windows-msvc
+            about_sha256: 9e2942533ef1c592c4a70bdb384cae1550a3f5fc9ae40379b6662e3d2f16fe02
+            rustflags: -Ctarget-feature=+crt-static
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: '1.100.0'
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Clang (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y clang-20 lld-20
+      - name: Install verified packaging tools
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Keep third-party tools and their license files outside the checkout.
+          cd "$(mktemp -d)"
+          about_asset="cargo-about-$CARGO_ABOUT_TAG-${{ matrix.about }}.tar.gz"
+          gh release download "$CARGO_ABOUT_TAG" -R EmbarkStudios/cargo-about -p "$about_asset"
+          printf '%s  %s\n' '${{ matrix.about_sha256 }}' "$about_asset" | sha256sum -c -
+
+          mkdir about
+          tar -xzf "$about_asset" -C about --strip-components=1
+          if [ "$RUNNER_OS" = Windows ]; then
+            cygpath -w "$PWD/about" >> "$GITHUB_PATH"
+          else
+            printf '%s\n' "$PWD/about" >> "$GITHUB_PATH"
+          fi
+      - name: Build
+        env:
+          RUSTFLAGS: -Ctarget-cpu=x86-64-v2 -Cllvm-args=-unroll-threshold=750 ${{ matrix.rustflags }}
+        run: cargo build --locked --profile size -p rpgmasd --target ${{ matrix.target }}
+      - name: Package (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          mkdir dist
+          cp target/${{ matrix.target }}/size/rpgmasd LICENSE.md dist/
+          (cd cli && cargo about generate --locked --target ${{ matrix.target }} about.hbs -o ../dist/THIRD-PARTY-NOTICE.md)
+          tar -cJf rpgmasd-cli-${{ matrix.target }}.tar.xz -C dist rpgmasd LICENSE.md THIRD-PARTY-NOTICE.md
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          mkdir dist
+          cp target/${{ matrix.target }}/size/rpgmasd.exe LICENSE.md dist/
+          (cd cli && cargo about generate --locked --target ${{ matrix.target }} about.hbs -o ../dist/THIRD-PARTY-NOTICE.md)
+          cd dist
+          7z a -t7z -m0=lzma2 -mx=9 ../rpgmasd-cli-${{ matrix.target }}.7z rpgmasd.exe LICENSE.md THIRD-PARTY-NOTICE.md
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist-cli-${{ matrix.target }}
+          path: rpgmasd-cli-${{ matrix.target }}.${{ matrix.ext }}
+          if-no-files-found: error
+
+  docs:
+    name: Rustdoc (${{ matrix.features || 'default' }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        features: ["", "--all-features", "--no-default-features", "--no-default-features --features alloc", "--no-default-features --features serde"]
+    env:
+      RUSTDOCFLAGS: -D warnings
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo doc --locked --no-deps --target-dir target/core-docs -p rpgm-asset-decrypter-lib ${{ matrix.features }}
+      - run: cargo test --locked --doc -p rpgm-asset-decrypter-lib ${{ matrix.features }}
+
+  capi-docs:
+    name: C binding docs (${{ matrix.features || 'default' }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        features: ["", "--no-default-features"]
+    env:
+      RUSTDOCFLAGS: -D warnings
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo doc --locked --no-deps --target-dir target/capi-docs -p rpgmasd-capi ${{ matrix.features }}
+
+  wasm-docs:
+    name: Wasm binding docs (${{ matrix.features || 'default' }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        features: ["", "--features rpgm-asset-decrypter-lib/std"]
+    env:
+      RUSTDOCFLAGS: -D warnings
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: stable
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo doc --locked --no-deps --target wasm32-unknown-unknown -p rpgmasd-wasm ${{ matrix.features }}
+
+  tsan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      RUSTFLAGS: -Zsanitizer=thread
+      CARGO_PROFILE_DEV_PANIC: unwind
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: ${{ env.NIGHTLY }}
+          components: rust-src
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked -Zbuild-std --target x86_64-unknown-linux-gnu -p rpgm-asset-decrypter-lib --test test a_keyed_decrypter_is_shared_between_threads_and_clones_are_independent
+
+  fuzz:
+    if: github.event_name != 'schedule'
+    uses: ./.github/workflows/fuzz.yml
+    with:
+      seconds: 60
