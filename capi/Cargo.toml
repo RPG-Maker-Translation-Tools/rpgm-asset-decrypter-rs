@@ -27,7 +27,7 @@ crate-type = ["cdylib", "staticlib", "rlib"]
 [features]
 default = ["std"]
 std = []
-# Required by `cargo-c`.
+# `cargo-c` enables this feature and refuses a package without it.
 capi = []
 
 [dependencies]

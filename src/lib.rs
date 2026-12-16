@@ -1,6 +1,6 @@
 #![cfg_attr(not(feature = "std"), no_std)]
+#![cfg_attr(any(feature = "alloc", not(doctest)), doc = include_str!("../README.md"))]
 #![allow(clippy::cast_possible_truncation)]
-#![doc = include_str!("../README.md")]
 
 #[cfg(feature = "alloc")]
 extern crate alloc;
@@ -561,7 +561,8 @@ impl Decrypter {
 /// fields, and the box after `ftyp` in M4A.
 ///
 /// Needs no key, so it can run before or after [`Decrypter::set_key_from_content`]. `file_content` must be the whole
-/// file: the M4A box is checked against the file's length.
+/// file: the M4A box is checked against the file's length. To validate a prefix without reading the whole file, use
+/// [`validate_content_prefix`].
 ///
 /// # Errors
 ///
@@ -569,7 +570,21 @@ impl Decrypter {
 /// - [`Error::UnexpectedEOF`] - if `file_content` ends before the fields are read.
 /// - [`Error::InvalidContent`] - if a field has a value that a file of `file_type` cannot have.
 pub fn validate_content(file_content: &[u8], file_type: FileType) -> Result<(), Error> {
-    if !file_content.starts_with(RPGM_HEADER) {
+    validate_content_prefix(file_content, file_content.len() as u64, file_type)
+}
+
+/// Like [`validate_content`], but accepts a `prefix` of the encrypted file along with the file's `total_len` in bytes.
+///
+/// The prefix needs to cover:
+/// - **PNG**: 45 bytes (`RPGM_HEADER`, the 16 encrypted bytes, and the IHDR fields)
+/// - **OGG**: the first two complete Ogg pages (at most 131,072 bytes)
+/// - **M4A**: 288 bytes (`RPGM_HEADER`, the 16 encrypted bytes, and the 256-byte box search window)
+///
+/// # Errors
+///
+/// The same as [`validate_content`].
+pub fn validate_content_prefix(prefix: &[u8], total_len: u64, file_type: FileType) -> Result<(), Error> {
+    if !prefix.starts_with(RPGM_HEADER) {
         return Err(Error::InvalidHeader);
     }
 
@@ -577,7 +592,7 @@ pub fn validate_content(file_content: &[u8], file_type: FileType) -> Result<(), 
         FileType::Png => {
             // IHDR data: width, height (4 bytes each), then bit depth, color type, compression method, filter method and
             // interlace method.
-            let ihdr_tail = file_content
+            let ihdr_tail = prefix
                 .get(HEADER_LENGTH * 2 + 8..HEADER_LENGTH * 2 + 13)
                 .ok_or(Error::UnexpectedEOF)?;
 
@@ -590,16 +605,17 @@ pub fn validate_content(file_content: &[u8], file_type: FileType) -> Result<(), 
             if valid { Ok(()) } else { Err(Error::InvalidContent) }
         }
         FileType::M4a => {
-            let rest = file_content.get(HEADER_LENGTH * 2..).ok_or(Error::UnexpectedEOF)?;
+            let rest = prefix.get(HEADER_LENGTH * 2..).ok_or(Error::UnexpectedEOF)?;
             let boundary = m4a_boundary(rest)?;
             let window = &rest[..rest.len().min(M4A_SEARCH_LENGTH)];
             let header = window
                 .get(boundary..boundary + M4A_BOX_HEADER_SIZE)
                 .ok_or(Error::InvalidContent)?;
-            let size = u64::from(u32::from_be_bytes([header[0], header[1], header[2], header[3]])) as usize;
+            let size = u64::from(u32::from_be_bytes([header[0], header[1], header[2], header[3]]));
+            let remaining = total_len.saturating_sub((HEADER_LENGTH * 2 + boundary) as u64);
 
             // The box must fit in the file, and its name must be printable: a PNG's width and height pass as a box size and name.
-            if (M4A_BOX_HEADER_SIZE..=rest.len() - boundary).contains(&size)
+            if (M4A_BOX_HEADER_SIZE as u64..=remaining).contains(&size)
                 && header[4..].iter().all(|byte| matches!(byte, b' '..=b'~'))
             {
                 Ok(())
@@ -608,10 +624,10 @@ pub fn validate_content(file_content: &[u8], file_type: FileType) -> Result<(), 
             }
         }
         FileType::Ogg => {
-            let (first_serial, serialno) = Decrypter::ogg_page_serials(file_content)?;
+            let (first_serial, serialno) = Decrypter::ogg_page_serials(prefix)?;
 
             // Page 1's sequence number (bytes 18..22, file offsets 34..38) and upper 16 serial bits are plaintext.
-            if file_content.get(34..38) == Some(&[0; 4]) && first_serial >> 16 == serialno >> 16 {
+            if prefix.get(34..38) == Some(&[0; 4]) && first_serial >> 16 == serialno >> 16 {
                 Ok(())
             } else {
                 Err(Error::InvalidContent)
@@ -642,9 +658,9 @@ fn m4a_boundary(rest: &[u8]) -> Result<usize, Error> {
 ///
 /// # Errors
 ///
-/// - [`Error::InvalidHeader`] – if `file_content` lacks the RPG Maker header.
-/// - [`Error::UnexpectedEOF`] – if the data ends unexpectedly.
-/// - [`Error::InvalidContent`] – if no key can be derived, e.g. an M4A with no box boundary.
+/// - [`Error::InvalidHeader`]  if `file_content` lacks the RPG Maker header.
+/// - [`Error::UnexpectedEOF`]  if the data ends unexpectedly.
+/// - [`Error::InvalidContent`]  if no key can be derived, e.g. an M4A with no box boundary.
 #[cfg(feature = "alloc")]
 pub fn decrypt(file_content: &[u8], file_type: FileType) -> Result<Vec<u8>, Error> {
     let mut decrypter = Decrypter::new();
@@ -659,9 +675,9 @@ pub fn decrypt(file_content: &[u8], file_type: FileType) -> Result<Vec<u8>, Erro
 ///
 /// # Errors
 ///
-/// - [`Error::InvalidHeader`] – if `file_content` lacks the RPG Maker header.
-/// - [`Error::UnexpectedEOF`] – if the data ends unexpectedly.
-/// - [`Error::InvalidContent`] – if no key can be derived, e.g. an M4A with no box boundary.
+/// - [`Error::InvalidHeader`]  if `file_content` lacks the RPG Maker header.
+/// - [`Error::UnexpectedEOF`]  if the data ends unexpectedly.
+/// - [`Error::InvalidContent`]  if no key can be derived, e.g. an M4A with no box boundary.
 pub fn decrypt_in_place(file_content: &mut [u8], file_type: FileType) -> Result<&[u8], Error> {
     let mut decrypter = Decrypter::new();
     decrypter.set_key_from_content(file_content, file_type)?;

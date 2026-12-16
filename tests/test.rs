@@ -763,8 +763,35 @@ mod validation {
             (MZ_OGG_DEFAULT, FileType::Ogg),
             (MZ_M4A_DEFAULT, FileType::M4a),
         ] {
-            assert_eq!(validate_content(&read(path).unwrap(), file_type), Ok(()), "{path}");
+            let file = read(path).unwrap();
+            assert_eq!(validate_content(&file, file_type), Ok(()), "{path}");
+            let prefix_len = match file_type {
+                FileType::Png => 45,
+                FileType::M4a => 288,
+                _ => file.len(),
+            };
+            assert_eq!(
+                rpgm_asset_decrypter_lib::validate_content_prefix(
+                    &file[..file.len().min(prefix_len)],
+                    file.len() as u64,
+                    file_type,
+                ),
+                Ok(()),
+                "{path}"
+            );
         }
+
+        // An M4A box that fits in `total_len` passes even when only a 288-byte prefix is supplied, and fails if
+        // `total_len` is smaller than the box.
+        let m4a = read("./tests/assets/variants/m4a-moov-first.rpgmvm").unwrap();
+        assert_eq!(
+            rpgm_asset_decrypter_lib::validate_content_prefix(&m4a[..288], m4a.len() as u64, FileType::M4a),
+            Ok(())
+        );
+        assert_eq!(
+            rpgm_asset_decrypter_lib::validate_content_prefix(&m4a[..288], 288, FileType::M4a),
+            Err(Error::InvalidContent)
+        );
     }
 
     // Used to panic on slicing past the end of the file.

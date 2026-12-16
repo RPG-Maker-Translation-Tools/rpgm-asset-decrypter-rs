@@ -13,20 +13,24 @@ wasm-pack build wasm --release --target nodejs --out-dir pkg-node
 
 Serve the web build over HTTP and await its default initializer once before calling the API. The Node.js build initializes on import.
 
-## Getting started
+## Usage
 
 - [Browser](examples/index.html) - Recover a PNG and convert it for a project with an empty key. Run `python -m http.server --bind 127.0.0.1 --directory wasm` and open [the example](http://127.0.0.1:8000/examples/).
-- [Node.js](examples/node.mjs) - Write the PNG and converted asset to separate files. Run `node wasm/examples/node.mjs image.rpgmvp image.png converted.rpgmvp`.
+- [Node.js](examples/basic.mjs) - Write the PNG and converted asset to separate files. Run `node wasm/examples/basic.mjs image.rpgmvp image.png converted.rpgmvp`.
 
-## API
+See the [examples](examples/README.md) and [tests](tests/README.md) for commands and required inputs.
 
-`fileTypeFromExtension(extension)` selects `FileType.Png`, `FileType.Ogg` or `FileType.M4a`. `validateContent(fileContent, fileType)` throws on invalid content.
+### Recover and re-encrypt an asset
 
-- `decryptAsset(fileContent, fileType)` infers the key and returns plaintext bytes. `encryptAsset(fileContent, key)` returns a complete prefixed asset. Both take and return `Uint8Array`. `defaultKey()` returns the hex key for an empty project key.
-- For multiple assets, create `new Decrypter()`. Call `setKeyFromStr(key)` or `setKeyFromContent(fileContent, fileType)`. The latter also returns the inferred key. `key()` returns `undefined` until a key is set.
-- `decrypt(fileContent)` and `encrypt(fileContent)` use the stored key. For streaming, handle the 16-byte file header separately and use the copy returned by `xorHeader(buffer)` for the first payload block. Copy the remaining bytes unchanged.
+`validateContent` checks the input against its `FileType`. `decryptAsset` and `Decrypter.encrypt` each return a new `Uint8Array`. Set the project key before encrypting. A thrown error’s `name` identifies the failure.
 
-Failures throw an `Error` whose `name` is a `RpgmasdErrorName` such as `KeyNotSet`, `InvalidHeader` or `UnexpectedEOF`.
+### Choose a key
+
+Use `setKeyFromStr` for the project key or `setKeyFromContent` to derive one from an asset. For an empty key use `defaultKey()`. See the [PNG round trip](examples/basic.mjs).
+
+M4A recovery guesses bytes 8 through 15. For exact recovery, supply the project key or derive it from a PNG or Ogg file from the same game.
+
+The API is documented on its declarations in the generated `rpgmasd_wasm.d.ts`.
 
 ## License
 

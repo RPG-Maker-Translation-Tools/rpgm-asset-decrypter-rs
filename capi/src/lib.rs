@@ -1,5 +1,12 @@
+//! Validate and transform MV and MZ assets in place.
+//!
+//! ```c
+//! if (rpgmasd_validate_content(bytes, size, RPGMASD_FILE_TYPE_PNG) == RPGMASD_STATUS_OK &&
+//!     rpgmasd_decrypt_asset_in_place(bytes, size, RPGMASD_FILE_TYPE_PNG) == RPGMASD_STATUS_OK)
+//!     fwrite(bytes + RPGMASD_HEADER_LENGTH, 1, size - RPGMASD_HEADER_LENGTH, output);
+//! ```
+
 #![cfg_attr(not(feature = "std"), no_std)]
-#![allow(clippy::too_long_first_doc_paragraph)]
 
 use core::{
     ffi::{CStr, c_char},
@@ -8,58 +15,11 @@ use core::{
 };
 use rpgm_asset_decrypter_lib::{
     Decrypter as InnerDecrypter, Error as InnerError, FileType as InnerFileType, decrypt_in_place, encrypt_in_place,
+    validate_content,
 };
 
-#[cfg(not(feature = "std"))]
-use core::sync::atomic::{AtomicUsize, Ordering};
-
-#[cfg(not(feature = "std"))]
-static PANIC_FN: AtomicUsize = AtomicUsize::new(0);
-
-/// Replaces the library's panic behavior. Never returns.
-pub type RpgmasdPanicFn = unsafe extern "C" fn() -> !;
-
-/// Registers the host's panic handler. Built without `std`, panics call it instead of trapping; with `std`,
-/// this has no effect. Optional. Call it before any other library call.
-///
-/// # Safety
-/// The handler must stay valid for the life of the process, must never return or unwind, and must not
-/// reenter the library.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rpgmasd_set_panic_handler(handler: RpgmasdPanicFn) {
-    #[cfg(not(feature = "std"))]
-    PANIC_FN.store(handler as usize, Ordering::Release);
-    #[cfg(feature = "std")]
-    let _ = handler;
-}
-
-// No allocator or heap types are used, so a no_std build needs only a panic handler. It's left out when the default
-// `std` feature is on: `std` already provides one, and a second causes a duplicate lang item.
-#[cfg(not(feature = "std"))]
-#[panic_handler]
-fn panic(_info: &core::panic::PanicInfo) -> ! {
-    let handler = PANIC_FN.load(Ordering::Acquire);
-    if handler != 0 {
-        // SAFETY: the only nonzero value stored is a `RpgmasdPanicFn` cast by the setter.
-        let handler: RpgmasdPanicFn = unsafe { core::mem::transmute(handler) };
-        // SAFETY: the host guarantees the handler never returns or unwinds.
-        unsafe { handler() }
-    }
-
-    #[cfg(target_os = "none")]
-    loop {
-        core::hint::spin_loop();
-    }
-
-    #[cfg(not(target_os = "none"))]
-    {
-        unsafe extern "C" {
-            fn abort() -> !;
-        }
-        // SAFETY: C `abort` has no preconditions.
-        unsafe { abort() }
-    }
-}
+mod runtime;
+pub use runtime::*;
 
 /// cbindgen:ignore
 // Prebuilt core references this on ELF even though the panic handler aborts.
@@ -389,24 +349,15 @@ pub unsafe extern "C" fn rpgmasd_decrypter_decrypt_in_place(
     data: *mut u8,
     data_len: usize,
 ) -> RpgmasdStatus {
-    if decrypter.is_null() || data.is_null() {
+    if decrypter.is_null() {
         return RpgmasdStatus::NullArgument;
-    }
-
-    if isize::try_from(data_len).is_err() {
-        return RpgmasdStatus::BufferTooSmall;
     }
 
     // SAFETY: caller guarantees `decrypter` points to a live `Decrypter` that nothing modifies during the call.
     let decrypter = unsafe { &(*decrypter).0 };
-    // SAFETY: caller guarantees `data` points to `data_len` readable and writable, initialized bytes,
-    // and `data_len <= isize::MAX`.
-    let data = unsafe { slice::from_raw_parts_mut(data, data_len) };
 
-    match decrypter.decrypt_in_place(data) {
-        Ok(_) => RpgmasdStatus::Ok,
-        Err(error) => error.into(),
-    }
+    // SAFETY: forwarded from the caller's guarantee about `data`.
+    unsafe { in_place(data, data_len, |data| decrypter.decrypt_in_place(data).map(|_| ())) }
 }
 
 /// Encrypts file content in place. Use the exact project key. Produces the raw
@@ -530,6 +481,40 @@ pub unsafe extern "C" fn rpgmasd_decrypter_encrypt_into(
     }
 
     RpgmasdStatus::Ok
+}
+
+/// Checks the plaintext fields of encrypted `data` that key recovery does not read: the PNG IHDR fields, the Ogg page
+/// fields, and the box after `ftyp` in M4A. Needs no key. `data` must be the whole file for M4A.
+///
+/// `file_type` is one of the `RPGMASD_FILE_TYPE_*` values. Returns `RPGMASD_STATUS_OK` on success,
+/// `RPGMASD_STATUS_NULL_ARGUMENT` if `data` is null, `RPGMASD_STATUS_INVALID_FILE_TYPE` for any other `file_type`,
+/// `RPGMASD_STATUS_BUFFER_TOO_SMALL` if `data_len` exceeds `PTRDIFF_MAX`, or `RPGMASD_STATUS_INVALID_HEADER`,
+/// `RPGMASD_STATUS_UNEXPECTED_EOF`, or `RPGMASD_STATUS_INVALID_CONTENT` on a mismatch.
+///
+/// # Safety
+///
+/// `data` must be readable for `data_len` bytes and not modified during the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rpgmasd_validate_content(data: *const u8, data_len: usize, file_type: u32) -> RpgmasdStatus {
+    if data.is_null() {
+        return RpgmasdStatus::NullArgument;
+    }
+
+    let Some(file_type) = file_type_from_raw(file_type) else {
+        return RpgmasdStatus::InvalidFileType;
+    };
+
+    if isize::try_from(data_len).is_err() {
+        return RpgmasdStatus::BufferTooSmall;
+    }
+
+    // SAFETY: caller guarantees `data` points to `data_len` readable, initialized bytes, and `data_len <= isize::MAX`.
+    let data = unsafe { slice::from_raw_parts(data, data_len) };
+
+    match validate_content(data, file_type) {
+        Ok(()) => RpgmasdStatus::Ok,
+        Err(error) => error.into(),
+    }
 }
 
 /// Decrypts RPG Maker file content in place, deriving the key from `data` itself; the result is valid from byte offset

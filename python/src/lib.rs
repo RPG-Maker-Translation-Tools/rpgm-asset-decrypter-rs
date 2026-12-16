@@ -1,6 +1,12 @@
-// `#[pymodule]` calls the `_native` function it expands from; pyproject's `module-name` fixes that name.
-#![allow(clippy::used_underscore_items)]
 //! `CPython` bindings. Generic buffers use memoryview operations available in the 3.10 stable ABI.
+//!
+//! ```python
+//! import rpgmasd
+//! kind = rpgmasd.FileType.from_extension(".rpgmvp")
+//! rpgmasd.validate_content(data, kind)
+//! png = rpgmasd.decrypt(data, kind)
+//! ```
+
 use pyo3::{
     exceptions::{PyBufferError, PyException},
     prelude::*,
@@ -55,7 +61,6 @@ impl FileType {
 }
 
 #[pymethods]
-#[allow(clippy::trivially_copy_pass_by_ref)] // Python methods borrow their receiver.
 impl FileType {
     #[staticmethod]
     fn from_extension(extension: &str) -> PyResult<Self> {
@@ -138,6 +143,9 @@ fn derive(inner: &mut core::Decrypter, data: &Bound<'_, PyAny>, file_type: FileT
 }
 
 fn copy_output<'py>(inner: &core::Decrypter, data: &Bound<'py, PyAny>, decrypt: bool) -> PyResult<Bound<'py, PyBytes>> {
+    if inner.key().is_none() {
+        return Err(error(core::Error::KeyNotSet));
+    }
     let input = snapshot(data)?;
     let bytes = input.as_bytes();
     if decrypt {
@@ -151,8 +159,6 @@ fn copy_output<'py>(inner: &core::Decrypter, data: &Bound<'py, PyAny>, decrypt: 
             Ok(())
         })
     } else {
-        // Check the key before allocating the output, including for an empty payload.
-        inner.encrypt_in_place(&mut []).map_err(error)?;
         let length = bytes
             .len()
             .checked_add(core::HEADER_LENGTH)
@@ -181,10 +187,7 @@ fn mutate<'py>(inner: &core::Decrypter, data: &Bound<'py, PyAny>, decrypt: bool)
         inner.encrypt_in_place(&mut head[..length]).map_err(error)?;
         &head[..length]
     };
-    let changed = PyBytes::new_with(data.py(), changed.len(), |out| {
-        out.copy_from_slice(changed);
-        Ok(())
-    })?;
+    let changed = PyBytes::new(data.py(), changed);
     result.set_item(
         PySlice::new(
             data.py(),
@@ -268,7 +271,19 @@ fn decrypt_in_place<'py>(file_content: &Bound<'py, PyAny>, file_type: FileType) 
 }
 #[pyfunction]
 fn validate_content(file_content: &Bound<'_, PyAny>, file_type: FileType) -> PyResult<()> {
-    core::validate_content(snapshot(file_content)?.as_bytes(), file_type.inner()).map_err(error)
+    let (bytes, total_len) = if let Ok(bytes) = file_content.cast::<PyBytes>() {
+        (bytes.clone(), bytes.as_bytes().len() as u64)
+    } else {
+        let view = view(file_content, false)?;
+        let total_len = view.len()? as u64;
+        let length = match file_type {
+            FileType::Png => 45,
+            FileType::Ogg => KEY_PREFIX_LENGTH,
+            FileType::M4a => 288,
+        };
+        (prefix(&view, length)?, total_len)
+    };
+    core::validate_content_prefix(bytes.as_bytes(), total_len, file_type.inner()).map_err(error)
 }
 
 #[pymodule(gil_used = true)]

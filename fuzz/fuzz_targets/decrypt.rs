@@ -1,5 +1,6 @@
 //! Validates and decrypts the input as every file type, and uses it as a key. The input is the raw file, so any asset
 //! is a seed.
+
 use rpgm_asset_decrypter_lib::{Decrypter, FileType, HEADER_LENGTH, decrypt, decrypt_in_place, validate_content};
 use std::fmt::Write as _;
 

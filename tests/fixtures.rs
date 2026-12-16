@@ -1,5 +1,6 @@
 // Real encoder output from `tests/assets/variants`, made by `generate.ts`. Each encrypted file has its plain counterpart,
 // encrypted there with an independent implementation of the format.
+
 #[cfg(feature = "alloc")]
 use rpgm_asset_decrypter_lib::decrypt;
 use rpgm_asset_decrypter_lib::{Decrypter, FileType};
@@ -78,10 +79,6 @@ fn derived_key_restores_every_variant() {
 
 #[cfg(feature = "alloc")]
 #[test]
-#[allow(
-    clippy::similar_names,
-    reason = "Names reflect the corresponding format fields or test cases."
-)]
 fn known_key_restores_every_variant_exactly() {
     for variant in &VARIANTS {
         let mut decrypter = Decrypter::new();

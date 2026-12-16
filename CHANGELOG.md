@@ -1,3 +1,36 @@
+## [6.2.0] Unreleased
+
+### Added
+
+- Added `validate_content_prefix(prefix, total_len, file_type)` so callers can validate M4A files without reading the entire file into memory.
+
+### Changed
+
+- CLI: Keyless `decrypt` and `extract-key` now validate content before deriving keys.
+
+### Fixed
+
+- CLI: Subdirectories whose names end in a supported asset extension are ignored instead of failing the run.
+
+### WASM
+
+- `validateContent` catches invalid `fileContent` arguments.
+- `validateContent` copies only the validated prefix for all formats (including M4A).
+- Key recovery copies only the required prefix for PNG and M4A.
+- JS allocation and copy calls now use `catch` so JS exceptions cannot lock `Decrypter`.
+
+### C API
+
+- Callers must synchronize allocator registration and panic handler changes with library use.
+- Added `rpgmasd_set_allocator(alloc, free)` in both builds. Caller-owned buffer operations still need no allocator.
+- Added `rpgmasd_validate_content`.
+- `rpgmasd_set_panic_handler` now accepts `NULL` to restore the default panic behavior.
+
+### Python
+
+- `validate_content` avoids copying full mutable buffers for all formats (including M4A).
+- `Decrypter.encrypt`/`decrypt` check for a set key before copying the input.
+
 ## 6.1.0
 
 - Added `rpgmasd_set_panic_handler`. The `no_std` C API no longer hardcodes CPU traps on panic; without a handler, it aborts on hosted targets and spins on bare metal.

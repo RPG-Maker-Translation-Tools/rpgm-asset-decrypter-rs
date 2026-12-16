@@ -1,5 +1,3 @@
-//! The C ABI and the Rust API must agree on every input, and both must match [`reference_payload`], which states the
-//! format directly: the first 16 bytes of a payload are`XORed`d with the key, and the rest is stored as it is.
 use proptest::{collection::vec, prelude::*, sample::select, test_runner::Config as ProptestConfig};
 use rpgm_asset_decrypter_lib::{Error, FileType, HEADER_LENGTH, RPGM_HEADER, decrypt_in_place, encrypt_in_place};
 use rpgmasd::{
@@ -143,7 +141,6 @@ proptest! {
     // Framed input is accepted by the C ABI exactly when the Rust API accepts it, and the bytes after the header agree.
     // Arbitrary bodies are almost never accepted, so half of the cases are a valid encrypted PNG, to reach that branch.
     #[test]
-    #[allow(clippy::option_if_let_else, reason = "Keep the existing explicit API and format-oriented organization.")]
     fn decrypt_in_place_agrees_across_the_c_abi_and_the_rust_api(
         (code, file_type) in file_types(),
         body in vec(any::<u8>(), 0..512),

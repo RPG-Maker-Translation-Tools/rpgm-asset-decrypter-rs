@@ -20,6 +20,29 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  python-musl:
+    name: Python wheel (musl)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: PyO3/maturin-action@v1
+        with:
+          target: x86_64-unknown-linux-musl
+          manylinux: musllinux_1_2
+          args: --locked --manifest-path python/Cargo.toml --profile python-dist --out wheels
+      - name: Verify musl wheel on Alpine
+        run: |
+          docker run --rm -v "$PWD:/io:ro" -w /io python:3.13-alpine \
+            sh -ec 'python -m pip install --no-index wheels/*-musllinux_1_2_x86_64.whl && python -c "import rpgmasd._native"'
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist-python-x86_64-unknown-linux-musl
+          path: wheels/*.whl
+          if-no-files-found: error
+
   python-wheels:
     name: Python wheel (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -42,13 +65,14 @@ jobs:
         shell: bash
         run: |
           python -m pip install mypy
-          MYPYPATH=python/bindings python -m mypy python/examples/basic.py --cache-dir target/mypy
+          python -m compileall -q python/examples
+          MYPYPATH=python/bindings python -m mypy python/examples --cache-dir target/mypy
       - uses: PyO3/maturin-action@v1
         with:
           command: build
           args: --manifest-path python/Cargo.toml --profile python-dist --locked --out target/python-dist
           target: x86_64
-          manylinux: '2014'
+          manylinux: '2_28'
       - uses: actions/upload-artifact@v7
         with:
           name: dist-python-${{ runner.os }}
@@ -176,6 +200,10 @@ jobs:
           toolchain: stable
           targets: thumbv7m-none-eabi
       - uses: Swatinem/rust-cache@v2
+      - name: Build and run Rust examples
+        run: |
+          cargo build --locked --all-features --examples
+          target/debug/examples/basic fuzz/seeds/asset.png_ "$RUNNER_TEMP/image.png" "$RUNNER_TEMP/converted.rpgmvp"
       - name: no_std
         run: cargo check --locked --all-targets -p rpgm-asset-decrypter-lib --no-default-features
       # A target without `std`: on the host, a dependency that pulls it in goes unnoticed.
@@ -204,6 +232,7 @@ jobs:
       - run: cargo check --locked -p rpgm-asset-decrypter-lib --lib --no-default-features
       - run: cargo check --locked -p rpgmasd-capi --lib --no-default-features
       - run: cargo check --locked -p rpgmasd-wasm --lib --target wasm32-unknown-unknown
+      - run: cargo check --locked -p rpgmasd
 
   miri:
     name: Miri
@@ -292,6 +321,11 @@ jobs:
           cc -std=c17 -Wall -Wextra -Werror $(pkg-config --cflags rpgmasd) capi/examples/basic.c target/debug/librpgmasd.a -lpthread -ldl -lm -o target/basic
           target/basic fuzz/seeds/asset.png_ target/image.png target/converted.rpgmvp
           target/capi/c_api_static
+      # Catches an example that no step here builds.
+      - name: Compile every C example
+        run: |
+          export PKG_CONFIG_PATH="$RUNNER_TEMP/capi-install/lib/pkgconfig"
+          cc -std=c17 -Wall -Wextra -Werror -c $(pkg-config --cflags rpgmasd) capi/examples/*.c
       - name: C test against the library without std
         run: |
           cargo build --locked -p rpgmasd-capi --no-default-features --target-dir target/nostd
@@ -319,6 +353,10 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: wasm-pack
+      # Catches an example that no step below runs.
+      - name: Compile every Node.js example
+        shell: bash
+        run: for file in wasm/examples/*.mjs; do node --check "$file"; done
       - run: cargo clippy --locked -p rpgmasd-wasm --target wasm32-unknown-unknown --all-targets --all-features -- -D warnings
       # wasm-pack exits 0 even when no test runs, so require at least one passing test.
       - name: Node.js tests
@@ -337,7 +375,7 @@ jobs:
           node wasm/tests/node.mjs
       - name: Run Node.js example
         run: |
-          node wasm/examples/node.mjs fuzz/seeds/asset.png_ target/image.png target/converted.rpgmvp
+          node wasm/examples/basic.mjs fuzz/seeds/asset.png_ target/image.png target/converted.rpgmvp
       # The README's build command; only a release build runs `wasm-opt` with the flags in `wasm/Cargo.toml`.
       - name: Release build
         run: wasm-pack build --release --target web wasm --locked

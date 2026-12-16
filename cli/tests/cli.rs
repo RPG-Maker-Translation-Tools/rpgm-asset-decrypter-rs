@@ -1,18 +1,3 @@
-//! End-to-end tests for the `rpgmasd` binary. Each test runs the built binary and checks its exit status, output and
-//! files.
-//!
-//! Scope: only what the CLI does itself: argument handling, extension dispatch, output naming, skip and overwrite
-//! rules, batch error accounting, `System.json` parsing, and the messages and exit codes it prints. The library's
-//! results are trusted here, not re-tested.
-//!
-//! Deliberately left out, because `rpgm-asset-decrypter-lib`'s tests cover them:
-//! - Cipher correctness and byte-exact round trips of every format, including the fixtures.
-//! - Key derivation from each format and its edge cases: malformed headers, M4A box search, Ogg page checks.
-//! - `FileType` and extension tables, the in-place APIs, property tests, and the C and WASM bindings.
-//!
-//! Also left out: IO failures and permissions, large batches, and duplicate-output detection on Windows and macOS
-//! (their file systems cannot hold both inputs, so that test is compiled out there).
-
 use std::{
     ffi::OsStr,
     fs::{self, create_dir_all, read, write},
@@ -428,6 +413,19 @@ fn non_utf8_output_names_that_differ_only_in_unpaired_surrogate_do_not_collide()
 }
 
 #[test]
+fn subdirectories_with_matching_extensions_are_ignored() {
+    let dir = TempDir::new("subdir-ext");
+    let input = input_with(&dir, &["test-aboba.png_"]);
+    create_dir_all(input.join("test-aboba.rpgmvp")).unwrap();
+    let output = dir.join("out");
+
+    let stdout = success(&run(&[&"decrypt", &"-i", &input, &"-o", &output]));
+
+    assert!(stdout.contains("Processed 1 file(s), skipped 0."), "{stdout}");
+    assert!(output.join("test-aboba.png").exists());
+}
+
+#[test]
 fn encrypt_ogg_and_m4a_use_engine_extension_and_header() {
     let dir = TempDir::new("ogg-m4a");
     let input = dir.join("in");
@@ -446,4 +444,30 @@ fn encrypt_ogg_and_m4a_use_engine_extension_and_header() {
             assert_eq!(&encrypted[..16], asset_decrypter::RPGM_HEADER, "{engine} {name}");
         }
     }
+}
+
+#[test]
+fn keyless_decrypt_and_extract_key_reject_corrupt_or_misnamed_assets() {
+    let dir = TempDir::new("validate-content");
+    let input = dir.join("in");
+    create_dir_all(&input).unwrap();
+
+    // Valid RPGMV header followed by zero bytes: not a valid PNG IHDR.
+    let mut corrupt_png = asset_decrypter::RPGM_HEADER.to_vec();
+    corrupt_png.resize(64, 0);
+    let corrupt_path = input.join("corrupt.png_");
+    write(&corrupt_path, &corrupt_png).unwrap();
+
+    // A valid encrypted PNG renamed to `.m4a_` must not decrypt as an M4A.
+    let misnamed_m4a = input.join("wrong.m4a_");
+    fs::copy(fixture("test-aboba.png_"), &misnamed_m4a).unwrap();
+
+    let output = dir.join("out");
+    let stderr = failure(&run(&[&"decrypt", &"-i", &input, &"-o", &output]));
+    assert!(stderr.contains("2 file(s) failed to process."), "{stderr}");
+    assert!(!output.join("corrupt.png").exists());
+    assert!(!output.join("wrong.m4a").exists());
+
+    let stderr = failure(&run(&[&"extract-key", &"-f", &corrupt_path]));
+    assert!(stderr.contains("doesn't look like the file type"), "{stderr}");
 }

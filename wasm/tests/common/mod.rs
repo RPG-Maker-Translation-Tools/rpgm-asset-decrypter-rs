@@ -1,8 +1,3 @@
-//! Run with `wasm-pack test --node wasm` (or `--headless --chrome` for a browser).
-#![allow(
-    clippy::similar_names,
-    reason = "Fixtures use bounded values, intentional wire bytes and descriptive format names."
-)]
 use rpgmasd_wasm::{
     Decrypter, FileType, JsUint8Array, decrypt_asset, default_key, encrypt_asset, file_type_from_extension,
     validate_asset_content,
@@ -172,12 +167,16 @@ fn failed_key_derivation_keeps_the_previous_key() {
 #[wasm_bindgen_test]
 fn validate_content_checks_what_key_recovery_does_not_read() {
     assert!(validate_asset_content(&array(PNG), FileType::Png.into()).is_ok());
+    assert!(validate_asset_content(&array(OGG), FileType::Ogg.into()).is_ok());
+    assert!(validate_asset_content(&array(M4A), FileType::M4a.into()).is_ok());
 
     // Zeros after a valid header have no IHDR.
     let mut garbage = PNG[..16].to_vec();
     garbage.resize(300, 0);
     let error = validate_asset_content(&array(&garbage), FileType::Png.into()).unwrap_err();
     assert_eq!(error_name(&error), "InvalidContent");
+
+    assert!(validate_asset_content(&JsValue::NULL.unchecked_into(), FileType::M4a.into()).is_err());
 }
 
 #[wasm_bindgen_test]

@@ -1,9 +1,7 @@
-#![allow(clippy::cast_possible_truncation)]
-
 use anyhow::{Result, bail};
 use asset_decrypter::{
     DECRYPTED_ASSET_EXTS, Decrypter, ENCRYPTED_ASSET_EXTS, FileType, HEADER_LENGTH, M4A_EXT, OGG_EXT, PNG_EXT,
-    RPGM_HEADER,
+    RPGM_HEADER, validate_content_prefix,
 };
 use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::{Value, from_str};
@@ -141,7 +139,6 @@ impl<'a> Processor<'a> {
             bail!("--engine argument is not specified.");
         }
 
-        #[allow(clippy::or_fun_call)]
         // Path::new is free, so the eager unwrap_or costs nothing.
         let output_dir = match (&cli.output_dir, &cli.file) {
             (Some(dir), _) => dir.as_path(),
@@ -211,11 +208,12 @@ impl<'a> Processor<'a> {
                 .read_to_end(&mut buf)?;
             buf
         } else {
-            let file_len = input.metadata()?.len() as usize;
-            let mut buf = Vec::with_capacity(PREFIX_LENGTH.min(file_len));
+            let file_len = input.metadata()?.len();
+            let mut buf = Vec::with_capacity(PREFIX_LENGTH.min(file_len as usize));
             Read::by_ref(&mut input)
                 .take(PREFIX_LENGTH as u64)
                 .read_to_end(&mut buf)?;
+            validate_content_prefix(&buf, file_len, file_type)?;
             self.decrypter.set_key_from_content(&buf, file_type)?;
             buf
         };
@@ -311,10 +309,11 @@ impl<'a> Processor<'a> {
             if file_type.is_m4a() {
                 bail!("M4A keys are guessed, so they can't be extracted. Use a PNG or OGG file, or `System.json`.");
             }
-            let mut prefix = Vec::with_capacity(PREFIX_LENGTH);
-            File::open(file_path)?
-                .take(PREFIX_LENGTH as u64)
-                .read_to_end(&mut prefix)?;
+            let input = File::open(file_path)?;
+            let file_len = input.metadata()?.len();
+            let mut prefix = Vec::with_capacity(PREFIX_LENGTH.min(file_len as usize));
+            input.take(PREFIX_LENGTH as u64).read_to_end(&mut prefix)?;
+            validate_content_prefix(&prefix, file_len, file_type)?;
             let key = self.decrypter.set_key_from_content(&prefix, file_type)?;
             println!("Encryption key: {key}");
         } else {
@@ -364,6 +363,9 @@ impl<'a> Processor<'a> {
             let Some(extension) = matching_extension(&path, allowed_extensions) else {
                 continue;
             };
+            if !path.is_file() {
+                continue;
+            }
 
             // A single broken file shouldn't throw away the rest of the batch.
             let result = if self.command == Command::Decrypt {

@@ -10,9 +10,13 @@ description = "Decrypt and encrypt RPG Maker MV/MZ audio and image assets."
 readme = "README.md"
 license = "WTFPL"
 license-files = ["LICENSE.txt"]
-classifiers = ["Programming Language :: Python :: Implementation :: CPython", "Programming Language :: Rust"]
+classifiers = [
+    "Programming Language :: Python :: Implementation :: CPython",
+    "Programming Language :: Rust",
+]
 
 [tool.maturin]
 python-source = "bindings"
 module-name = "rpgmasd._native"
 profile = "python-dist"
+locked = true
