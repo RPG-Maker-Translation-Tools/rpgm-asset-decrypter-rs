@@ -1,7 +1,11 @@
 """Validate the single CI wheel before publishing it as a build artifact."""
 
 import sys
-import tomllib
+
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python 3.10 wheel runners
+    import tomli as tomllib
 from email.parser import BytesParser
 from pathlib import Path
 from zipfile import ZipFile
