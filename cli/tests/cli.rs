@@ -31,7 +31,9 @@ impl Drop for TempDir {
 }
 
 fn fixture(name: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name)
+    let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/assets");
+    let mz = assets.join("mz").join(name);
+    if mz.exists() { mz } else { assets.join("mv").join(name) }
 }
 
 /// Creates `<dir>/in` holding copies of the named fixtures and returns it.
@@ -94,19 +96,23 @@ fn decrypt_names_outputs_and_runs_without_a_key() {
 }
 
 #[test]
-fn wrong_key_fails_with_hint_and_writes_nothing() {
+fn wrong_key_writes_output_and_warns_once() {
     let dir = TempDir::new("wrong-key");
     let input = input_with(&dir, &["test-aboba.png_"]);
+    fs::copy(fixture("test-aboba.png_"), input.join("second.png_")).unwrap();
     let output = dir.join("out");
 
-    let stderr = failure(&run(&[&"decrypt", &"-i", &input, &"-o", &output, &"-e", &DEFAULT_KEY]));
+    let out = run(&[&"decrypt", &"-i", &input, &"-o", &output, &"-e", &DEFAULT_KEY]);
 
+    assert!(success(&out).contains("Processed 2 file(s), skipped 0."));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(stderr.matches("Warning:").count(), 1, "{stderr}");
     assert!(
-        stderr.contains("invalid signature. Check if you supplied correct key"),
+        stderr.contains("2 decrypted file(s) don't look like valid data"),
         "{stderr}"
     );
-    assert!(stderr.contains("1 file(s) failed to process."), "{stderr}");
-    assert!(!output.join("test-aboba.png").exists());
+    assert!(output.join("test-aboba.png").exists());
+    assert!(output.join("second.png").exists());
 }
 
 #[test]
@@ -191,6 +197,7 @@ fn extract_key_rejects_unusable_system_json() {
     for (label, content, message) in [
         ("empty", r#"{"encryptionKey": ""}"#, "`encryptionKey` is empty"),
         ("missing", r#"{"currentVersion": 1}"#, "`encryptionKey` not found"),
+        ("invalid", r#"{"encryptionKey": "zz"}"#, "Key must have a fixed length"),
     ] {
         let dir = TempDir::new(&format!("system-json-{label}"));
         let path = dir.join("System.json");
@@ -329,6 +336,34 @@ fn outputs_differing_only_in_case_collide_on_every_system() {
 }
 
 #[test]
+fn a_broken_input_does_not_claim_the_output_name() {
+    let dir = TempDir::new("broken-claim");
+    let input = input_with(&dir, &[]);
+    write(input.join("a.png_"), b"broken").unwrap();
+    fs::copy(fixture("test-aboba.png_"), input.join("a.rpgmvp")).unwrap();
+    let output = dir.join("out");
+
+    let stderr = failure(&run(&[&"decrypt", &"-i", &input, &"-o", &output]));
+
+    assert!(stderr.contains("1 file(s) failed to process."), "{stderr}");
+    assert!(output.join("a.png").exists());
+}
+
+#[test]
+fn encrypt_rejects_an_empty_file() {
+    let dir = TempDir::new("encrypt-empty");
+    write(dir.join("empty.png"), b"").unwrap();
+    let output = dir.join("out");
+
+    let stderr = failure(&run(&[
+        &"encrypt", &"-i", &dir.0, &"-o", &output, &"-E", &"mv", &"-e", &ABOBA_KEY,
+    ]));
+
+    assert!(stderr.contains("File is empty."), "{stderr}");
+    assert!(!output.join("empty.rpgmvp").exists());
+}
+
+#[test]
 fn encrypt_skips_existing_output_unless_overwrite_is_given() {
     let dir = TempDir::new("encrypt-overwrite");
     write_plain_png(&dir, "a.png");
@@ -447,7 +482,7 @@ fn encrypt_ogg_and_m4a_use_engine_extension_and_header() {
 }
 
 #[test]
-fn keyless_decrypt_and_extract_key_reject_corrupt_or_misnamed_assets() {
+fn corrupt_or_misnamed_assets_warn_on_decrypt_and_fail_extract_key() {
     let dir = TempDir::new("validate-content");
     let input = dir.join("in");
     create_dir_all(&input).unwrap();
@@ -463,10 +498,15 @@ fn keyless_decrypt_and_extract_key_reject_corrupt_or_misnamed_assets() {
     fs::copy(fixture("test-aboba.png_"), &misnamed_m4a).unwrap();
 
     let output = dir.join("out");
-    let stderr = failure(&run(&[&"decrypt", &"-i", &input, &"-o", &output]));
-    assert!(stderr.contains("2 file(s) failed to process."), "{stderr}");
-    assert!(!output.join("corrupt.png").exists());
-    assert!(!output.join("wrong.m4a").exists());
+    let out = run(&[&"decrypt", &"-i", &input, &"-o", &output]);
+    success(&out);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("2 decrypted file(s) don't look like valid data"),
+        "{stderr}"
+    );
+    assert!(output.join("corrupt.png").exists());
+    assert!(output.join("wrong.m4a").exists());
 
     let stderr = failure(&run(&[&"extract-key", &"-f", &corrupt_path]));
     assert!(stderr.contains("doesn't look like the file type"), "{stderr}");

@@ -1,15 +1,11 @@
 #![cfg_attr(not(feature = "std"), no_std)]
 #![cfg_attr(any(feature = "alloc", not(doctest)), doc = include_str!("../README.md"))]
-#![allow(clippy::cast_possible_truncation)]
 
 #[cfg(feature = "alloc")]
 extern crate alloc;
 
 #[cfg(all(feature = "alloc", not(feature = "std")))]
 use alloc::vec::Vec;
-
-#[cfg(feature = "serde")]
-use serde::{Deserialize, Serialize};
 
 const HEX_CHARS: &[u8; 16] = b"0123456789abcdef";
 
@@ -50,6 +46,9 @@ const M4A_MAGIC: (usize, &[u8]) = (4, b"ftyp");
 // The box after `ftyp` is searched for within this many bytes after the 16-byte header, and its header is 8 bytes.
 const M4A_SEARCH_LENGTH: usize = 256;
 const M4A_BOX_HEADER_SIZE: usize = 8;
+const M4A_LARGE_BOX_HEADER_SIZE: usize = 16;
+// Header, segment table and body of the largest Ogg page.
+const OGG_MAX_PAGE_LENGTH: usize = 27 + 255 + 255 * 255;
 
 /// Header every RPG Maker encrypted file starts with. `Decrypter::encrypt` includes it; the `*_encrypt_in_place`
 /// output needs it prepended.
@@ -146,6 +145,27 @@ impl FileType {
         }
     }
 
+    /// How many bytes from the start of an encrypted file [`Decrypter::set_key_from_content`] can read at most.
+    #[must_use]
+    pub const fn key_prefix_len(self) -> usize {
+        match self {
+            Self::Png => HEADER_LENGTH * 2,
+            Self::Ogg => HEADER_LENGTH + OGG_MAX_PAGE_LENGTH * 2,
+            Self::M4a => HEADER_LENGTH * 2 + M4A_SEARCH_LENGTH,
+        }
+    }
+
+    /// How many bytes from the start of an encrypted file [`validate_content_prefix`] can read at most. Never less than
+    /// [`FileType::key_prefix_len`].
+    #[must_use]
+    pub const fn validate_prefix_len(self) -> usize {
+        match self {
+            // Up to the end of the IHDR fields.
+            Self::Png => HEADER_LENGTH * 2 + 13,
+            Self::Ogg | Self::M4a => self.key_prefix_len(),
+        }
+    }
+
     /// Whether `plain` (decrypted file content) starts with this type's magic bytes.
     ///
     /// # Errors
@@ -209,7 +229,6 @@ impl core::convert::TryFrom<&std::ffi::OsStr> for FileType {
 
 /// Errors returned by this crate.
 #[derive(Clone, Debug, Eq, PartialEq)]
-#[cfg_attr(feature = "serde", derive(Deserialize, Serialize))]
 #[non_exhaustive]
 #[repr(u8)]
 pub enum Error {
@@ -403,7 +422,7 @@ impl Decrypter {
     /// The content is not validated; use [`validate_content`] for that. An M4A-derived key includes guessed bytes and
     /// is intended only for best-effort M4A decryption.
     ///
-    /// The prefix needs to cover:
+    /// [`FileType::key_prefix_len`] bytes are always enough. The prefix needs to cover:
     /// - **PNG**: 32 bytes (`RPGM_HEADER` and the 16 bytes after it)
     /// - **OGG**: the first two complete Ogg pages (typically a few KB)
     /// - **M4A**: the box after `ftyp`, which starts within the first 288 bytes after the header
@@ -501,11 +520,17 @@ impl Decrypter {
     /// # Errors
     ///
     /// - [`Error::KeyNotSet`] - if the key is not set.
+    /// - [`Error::UnexpectedEOF`] - if `file_content` is empty: there is nothing to encrypt, and the header-only result
+    ///   could not be decrypted.
     #[inline]
     #[cfg(feature = "alloc")]
     pub fn encrypt(&self, file_content: &[u8]) -> Result<Vec<u8>, Error> {
         if !self.has_key {
             return Err(Error::KeyNotSet);
+        }
+
+        if file_content.is_empty() {
+            return Err(Error::UnexpectedEOF);
         }
 
         let mut output_data = Vec::with_capacity(HEADER_LENGTH + file_content.len());
@@ -575,9 +600,9 @@ pub fn validate_content(file_content: &[u8], file_type: FileType) -> Result<(), 
 
 /// Like [`validate_content`], but accepts a `prefix` of the encrypted file along with the file's `total_len` in bytes.
 ///
-/// The prefix needs to cover:
+/// [`FileType::validate_prefix_len`] bytes are always enough. The prefix needs to cover:
 /// - **PNG**: 45 bytes (`RPGM_HEADER`, the 16 encrypted bytes, and the IHDR fields)
-/// - **OGG**: the first two complete Ogg pages (at most 131,072 bytes)
+/// - **OGG**: the first two complete Ogg pages (at most 130,630 bytes)
 /// - **M4A**: 288 bytes (`RPGM_HEADER`, the 16 encrypted bytes, and the 256-byte box search window)
 ///
 /// # Errors
@@ -608,14 +633,31 @@ pub fn validate_content_prefix(prefix: &[u8], total_len: u64, file_type: FileTyp
             let rest = prefix.get(HEADER_LENGTH * 2..).ok_or(Error::UnexpectedEOF)?;
             let boundary = m4a_boundary(rest)?;
             let window = &rest[..rest.len().min(M4A_SEARCH_LENGTH)];
+            // A window shorter than the search length ends where the prefix does, not where the file does.
+            let truncated = if window.len() < M4A_SEARCH_LENGTH {
+                Error::UnexpectedEOF
+            } else {
+                Error::InvalidContent
+            };
             let header = window
                 .get(boundary..boundary + M4A_BOX_HEADER_SIZE)
-                .ok_or(Error::InvalidContent)?;
-            let size = u64::from(u32::from_be_bytes([header[0], header[1], header[2], header[3]]));
+                .ok_or_else(|| truncated.clone())?;
+            let short_size = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
+            // A size of 1 means a 64-bit size follows the name.
+            let (size, header_size) = if short_size == 1 {
+                let large = window
+                    .get(boundary + M4A_BOX_HEADER_SIZE..boundary + M4A_LARGE_BOX_HEADER_SIZE)
+                    .and_then(|bytes| bytes.try_into().ok())
+                    .ok_or_else(|| truncated.clone())?;
+                (u64::from_be_bytes(large), M4A_LARGE_BOX_HEADER_SIZE)
+            } else {
+                (u64::from(short_size), M4A_BOX_HEADER_SIZE)
+            };
             let remaining = total_len.saturating_sub((HEADER_LENGTH * 2 + boundary) as u64);
 
             // The box must fit in the file, and its name must be printable: a PNG's width and height pass as a box size and name.
-            if (M4A_BOX_HEADER_SIZE as u64..=remaining).contains(&size)
+            // A size of 0 means "to the end of the file"; `m4a_boundary` only finds it on `moov`.
+            if (short_size == 0 || (header_size as u64..=remaining).contains(&size))
                 && header[4..].iter().all(|byte| matches!(byte, b' '..=b'~'))
             {
                 Ok(())
@@ -637,14 +679,27 @@ pub fn validate_content_prefix(prefix: &[u8], total_len: u64, file_type: FileTyp
 }
 
 /// Offset in `rest` (the file after the RPG Maker header and its 16 encrypted bytes) of the box after `ftyp`: the first
-/// word that is neither a printable brand nor zero. iTunes ends its brand list with a zero word, which is skipped.
+/// word that is neither a printable brand nor zero. iTunes ends its brand list with a zero word, which is skipped,
+/// unless `moov` follows it: then it is the size of a `moov` box that runs to the end of the file.
 fn m4a_boundary(rest: &[u8]) -> Result<usize, Error> {
     let window = &rest[..rest.len().min(M4A_SEARCH_LENGTH)];
     window
         .chunks_exact(4)
-        .position(|brand| brand != [0; 4] && !brand.iter().all(|byte| matches!(byte, b' '..=b'~')))
+        .enumerate()
+        .position(|(index, brand)| {
+            if brand == [0; 4] {
+                window.get(index * 4 + 4..index * 4 + 8) == Some(b"moov")
+            } else {
+                !brand.iter().all(|byte| matches!(byte, b' '..=b'~'))
+            }
+        })
         .map(|index| index * 4)
-        .ok_or(Error::InvalidContent)
+        // A window shorter than the search length may just be a prefix that ends before the boundary.
+        .ok_or(if window.len() < M4A_SEARCH_LENGTH {
+            Error::UnexpectedEOF
+        } else {
+            Error::InvalidContent
+        })
 }
 
 /// Decrypts RPG Maker file content, deriving the key from `file_content` itself. To use a known key, set it on a
@@ -693,6 +748,7 @@ pub fn decrypt_in_place(file_content: &mut [u8], file_type: FileType) -> Result<
 ///
 /// - [`Error::InvalidKeyLength`] - if key's length is not 32 bytes.
 /// - [`Error::InvalidKey`] - if key contains anything but hexadecimal digits.
+/// - [`Error::UnexpectedEOF`] - if `file_content` is empty.
 #[cfg(feature = "alloc")]
 pub fn encrypt(file_content: &[u8], key: &str) -> Result<Vec<u8>, Error> {
     let mut decrypter = Decrypter::new();

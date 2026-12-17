@@ -5,8 +5,7 @@
 #   bash fuzz/fuzz.sh <target> [seconds]   without seconds, runs until Ctrl-C
 #
 # Targets are the bins in fuzz/Cargo.toml. Any file is a valid seed: to keep a crash as a regression
-# test, copy it into fuzz/seeds/. The corpus maintains itself (fuzz/corpus.tar.gz, if there is one,
-# is a head start for an empty corpus). Everything generated goes to $FUZZ_WORK (default ~/.cache/fuzz/<repo>).
+# test, copy it into fuzz/seeds/. The corpus maintains itself (CI carries it between runs). Everything generated goes to $FUZZ_WORK (default ~/.cache/fuzz/<repo>).
 #
 # Reported: crashes, hangs (over 5 s), memory errors, leaks, and runaway allocations (MEMORY_MB, default 2048).
 #
@@ -113,9 +112,6 @@ if ((!smoke)); then
     [[ -z $fixed ]] || xargs -d '\n' rm -f <<< "$fixed"
 fi
 check "$known" "earlier finding"
-if [[ -z $(ls -A "$corpus") && -f $fuzz/corpus.tar.gz ]]; then
-    tar -xzf "$fuzz/corpus.tar.gz" -C "$corpus"
-fi
 find "$fuzz/seeds" -type f ! -name '.*' -exec cp -f -t "$corpus" {} + 2> /dev/null || true
 [[ -n $(ls -A "$corpus") ]] || echo seed > "$corpus/seed"
 

@@ -29,7 +29,6 @@ cargo add rpgm-asset-decrypter-lib
 | _(none)_ | In-place decryption and encryption on caller-owned buffers. `no_std`, no allocator. |
 | `alloc` | The `Vec`-returning `encrypt`/`decrypt` functions and methods. |
 | `std` _(default)_ | `alloc` plus `TryFrom<&OsStr>` for `FileType`. |
-| `serde` | Serialization for `Error`. |
 
 ## Usage
 

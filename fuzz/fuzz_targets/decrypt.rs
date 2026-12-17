@@ -1,7 +1,9 @@
 //! Validates and decrypts the input as every file type, and uses it as a key. The input is the raw file, so any asset
 //! is a seed.
 
-use rpgm_asset_decrypter_lib::{Decrypter, FileType, HEADER_LENGTH, decrypt, decrypt_in_place, validate_content};
+use rpgm_asset_decrypter_lib::{
+    Decrypter, FileType, HEADER_LENGTH, decrypt, decrypt_in_place, validate_content, validate_content_prefix,
+};
 use std::fmt::Write as _;
 
 fn main() {
@@ -16,15 +18,21 @@ fn main() {
 fn decrypt_as(file: &[u8], file_type: FileType) {
     let first = decrypt(file, file_type);
 
-    // Key recovery may be given a prefix of the file (the WASM bindings pass at most 128 KiB); a key derived from one
-    // must be the whole file's. The last byte picks how much to cut.
-    let prefix = &file[..file.len() - usize::from(file.last().copied().unwrap_or(0)).min(file.len())];
-    if let Ok(key) = Decrypter::new().set_key_from_content(prefix, file_type) {
+    // Key recovery and validation may be given just the prefix they read (the bindings pass nothing more): the result
+    // must be the whole file's.
+    let key_prefix = &file[..file.len().min(file_type.key_prefix_len())];
+    if let Ok(key) = Decrypter::new().set_key_from_content(key_prefix, file_type) {
         assert!(
             Decrypter::new().set_key_from_content(file, file_type) == Ok(key),
             "a prefix of the file gave another key"
         );
     }
+
+    let validate_prefix = &file[..file.len().min(file_type.validate_prefix_len())];
+    assert!(
+        validate_content_prefix(validate_prefix, file.len() as u64, file_type) == validate_content(file, file_type),
+        "validating a prefix of the file disagrees with validating the file"
+    );
 
     // Validation reads everything key recovery reads, so a file that passes it must decrypt.
     if validate_content(file, file_type).is_ok() {

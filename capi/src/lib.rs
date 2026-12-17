@@ -147,7 +147,9 @@ pub const extern "C" fn rpgmasd_decrypter_align() -> usize {
     RPGMASD_DECRYPTER_ALIGN
 }
 
-/// Copies the 16-byte RPG Maker encryption header into `out`. Prepend it to the output of the
+/// Copies the 16-byte RPG Maker encryption header into `out`.
+///
+/// Prepend it to the output of the
 /// `*_encrypt_in_place` functions to produce a complete encrypted file (or use
 /// `rpgmasd_decrypter_encrypt_into`, which does it for you).
 ///
@@ -278,9 +280,12 @@ pub unsafe extern "C" fn rpgmasd_decrypter_set_key_from_str(
     }
 }
 
-/// Sets the key of the decrypter from encrypted `data`, writing the derived 32-character hex key as a
+/// Sets the key of the decrypter from encrypted `data`.
+///
+/// Writes the derived 32-character hex key as a
 /// NUL-terminated string into `out_key`, which must have room for `out_key_len` bytes - at least
 /// `RPGMASD_KEY_BUFFER_LENGTH`.
+///
 /// An M4A-derived key includes guessed bytes and is intended only for best-effort decryption.
 ///
 /// `file_type` is one of the `RPGMASD_FILE_TYPE_*` values. Returns `RPGMASD_STATUS_OK` on success,
@@ -334,7 +339,9 @@ pub unsafe extern "C" fn rpgmasd_decrypter_set_key_from_content(
 }
 
 /// Decrypts RPG Maker file content in place with the decrypter's key (`RPGMASD_STATUS_KEY_NOT_SET` without one), which
-/// isn't checked against `data`: a wrong key gives garbage. Decrypted data is valid starting at byte offset 16 of
+/// isn't checked against `data`: a wrong key gives garbage.
+///
+/// Decrypted data is valid starting at byte offset 16 of
 /// `data`. The decrypter isn't modified, so several threads can share one keyed decrypter. On failure, `data` is left
 /// unmodified.
 ///
@@ -360,7 +367,9 @@ pub unsafe extern "C" fn rpgmasd_decrypter_decrypt_in_place(
     unsafe { in_place(data, data_len, |data| decrypter.decrypt_in_place(data).map(|_| ())) }
 }
 
-/// Encrypts file content in place. Use the exact project key. Produces the raw
+/// Encrypts file content in place.
+///
+/// Use the exact project key. Produces the raw
 /// encrypted payload, without the RPG Maker header; see `rpgmasd_header` and
 /// `rpgmasd_decrypter_encrypt_into`. `data` is encrypted as it is, and is left unmodified on failure.
 ///
@@ -419,8 +428,8 @@ pub unsafe extern "C" fn rpgmasd_decrypter_xor_header(
 /// Encrypts file content into a separate buffer: the RPG Maker header followed by the encrypted `data`, which is not
 /// modified. Use the exact project key. On failure, `out` is left untouched.
 ///
-/// The output is `RPGMASD_HEADER_LENGTH + data_len` bytes long and must fit in `out_cap` bytes. Once the key is
-/// checked, its length is written to `out_len`, also when `RPGMASD_STATUS_BUFFER_TOO_SMALL` is returned, which tells
+/// The output is `RPGMASD_HEADER_LENGTH + data_len` bytes long and must fit in `out_cap` bytes. An empty `data`
+/// (`data_len` of 0) gives `RPGMASD_STATUS_UNEXPECTED_EOF`. Once the key and `data_len` are checked, its length is written to `out_len`, also when `RPGMASD_STATUS_BUFFER_TOO_SMALL` is returned, which tells
 /// the size to allocate. On any other failure (including a `data_len` so large that the output length exceeds
 /// `PTRDIFF_MAX`), `out_len` is left unwritten.
 ///
@@ -456,6 +465,11 @@ pub unsafe extern "C" fn rpgmasd_decrypter_encrypt_into(
         return RpgmasdStatus::KeyNotSet;
     }
 
+    // Nothing to encrypt, and a header-only file can't be decrypted.
+    if data_len == 0 {
+        return RpgmasdStatus::UnexpectedEof;
+    }
+
     // SAFETY: caller guarantees `out_len` is valid for writes.
     unsafe { out_len.write(needed) };
 
@@ -484,7 +498,9 @@ pub unsafe extern "C" fn rpgmasd_decrypter_encrypt_into(
 }
 
 /// Checks the plaintext fields of encrypted `data` that key recovery does not read: the PNG IHDR fields, the Ogg page
-/// fields, and the box after `ftyp` in M4A. Needs no key. `data` must be the whole file for M4A.
+/// fields, and the box after `ftyp` in M4A.
+///
+/// Needs no key. `data` must be the whole file for M4A.
 ///
 /// `file_type` is one of the `RPGMASD_FILE_TYPE_*` values. Returns `RPGMASD_STATUS_OK` on success,
 /// `RPGMASD_STATUS_NULL_ARGUMENT` if `data` is null, `RPGMASD_STATUS_INVALID_FILE_TYPE` for any other `file_type`,
@@ -518,7 +534,9 @@ pub unsafe extern "C" fn rpgmasd_validate_content(data: *const u8, data_len: usi
 }
 
 /// Decrypts RPG Maker file content in place, deriving the key from `data` itself; the result is valid from byte offset
-/// 16. A key derived from an M4A includes guessed bytes, so bytes 8..16 of a decrypted M4A may differ from the
+/// 16.
+///
+/// A key derived from an M4A includes guessed bytes, so bytes 8..16 of a decrypted M4A may differ from the
 /// original. On failure, `data` is left unmodified.
 ///
 /// `file_type` is one of the `RPGMASD_FILE_TYPE_*` values; any other value gives
@@ -546,6 +564,7 @@ pub unsafe extern "C" fn rpgmasd_decrypt_asset_in_place(
 }
 
 /// Encrypts file content in place using a NUL-terminated key string and a temporary `Decrypter` instance.
+///
 /// Produces the raw encrypted payload, without the RPG Maker header; see `rpgmasd_header`. `data` is encrypted as
 /// it is, and is left unmodified on failure.
 ///

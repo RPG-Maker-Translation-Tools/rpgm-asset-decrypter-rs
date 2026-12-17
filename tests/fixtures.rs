@@ -79,6 +79,7 @@ fn derived_key_restores_every_variant() {
 
 #[cfg(feature = "alloc")]
 #[test]
+#[allow(clippy::similar_names)]
 fn known_key_restores_every_variant_exactly() {
     for variant in &VARIANTS {
         let mut decrypter = Decrypter::new();

@@ -31,6 +31,7 @@ fn error_name(error: &JsValue) -> String {
 }
 
 #[wasm_bindgen_test]
+#[allow(clippy::similar_names)]
 fn each_file_yields_its_own_projects_key() {
     let mut decrypter = Decrypter::new();
     assert_eq!(decrypter.key(), None);
@@ -54,6 +55,7 @@ fn each_file_yields_its_own_projects_key() {
 }
 
 #[wasm_bindgen_test]
+#[allow(clippy::similar_names)]
 fn encrypt_includes_header_and_roundtrips() {
     let decrypted = bytes(decrypt_asset(&array(PNG), FileType::Png.into()).unwrap());
     assert_eq!(bytes(encrypt_asset(&array(&decrypted), DEFAULT_KEY).unwrap()), PNG);
@@ -64,6 +66,7 @@ fn encrypt_includes_header_and_roundtrips() {
 }
 
 #[wasm_bindgen_test]
+#[allow(clippy::similar_names)]
 fn decrypt_needs_a_key() {
     let mut decrypter = Decrypter::new();
     let error = decrypter.decrypt(&array(PNG)).err().unwrap();
@@ -80,6 +83,7 @@ fn default_key_is_exported() {
 }
 
 #[wasm_bindgen_test]
+#[allow(clippy::similar_names)]
 fn ogg_and_m4a_keys_are_derived() {
     let mut decrypter = Decrypter::new();
     let key = decrypter
@@ -220,6 +224,7 @@ fn errors_are_js_errors_named_after_the_variant() {
 }
 
 #[wasm_bindgen_test]
+#[allow(clippy::similar_names)]
 fn invalid_file_type_throws_named_error_without_locking_decrypter() {
     let mut decrypter = Decrypter::new();
 
@@ -316,4 +321,11 @@ fn xor_header_needs_a_key_and_is_an_involution() {
     assert_eq!(xored_full, PNG[16..]);
 
     assert!(decrypter.xor_header(&JsValue::NULL.unchecked_into()).is_err());
+}
+
+#[wasm_bindgen_test]
+fn wider_typed_arrays_are_rejected() {
+    let wide: JsValue = js_sys::Uint16Array::new_with_length(32).into();
+    let error = encrypt_asset(wide.unchecked_ref(), DEFAULT_KEY).err().unwrap();
+    assert_eq!(error_name(&error), "InvalidContent");
 }

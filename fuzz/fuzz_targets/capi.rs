@@ -122,7 +122,8 @@ fn derive_key_then_decrypt(data: &[u8], file_type: u32, core: Option<FileType>) 
 // Encryption with a key taken from the input: its first 16 bytes as hex, so the key is always valid. The output buffer's
 // capacity comes from the input too, so both the success and the `BufferTooSmall` paths run.
 fn encrypt_with_key(data: &[u8]) {
-    if data.len() < 16 {
+    // Also skips an empty payload, which `encrypt` rejects.
+    if data.len() <= 16 {
         return;
     }
 

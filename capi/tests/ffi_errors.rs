@@ -654,6 +654,30 @@ fn a_failed_encrypt_into_leaves_the_output_alone() {
 }
 
 #[test]
+fn encrypt_into_rejects_empty_data_and_leaves_the_output_alone() {
+    let decrypter = keyed();
+    let mut out = vec![0xaau8; RPGMASD_HEADER_LENGTH];
+    let mut out_len = 0usize;
+
+    // SAFETY: `data` is never read for zero bytes, and `out` is writable for its length.
+    unsafe {
+        assert_eq!(
+            rpgmasd_decrypter_encrypt_into(
+                decrypter.as_ptr(),
+                out.as_ptr(),
+                0,
+                out.as_mut_ptr(),
+                RPGMASD_HEADER_LENGTH,
+                std::ptr::addr_of_mut!(out_len),
+            ),
+            RpgmasdStatus::UnexpectedEof
+        );
+    }
+    assert_eq!(out_len, 0);
+    assert!(out.iter().all(|&byte| byte == 0xaa));
+}
+
+#[test]
 fn the_one_shot_encrypt_checks_its_arguments() {
     let mut data = png();
 

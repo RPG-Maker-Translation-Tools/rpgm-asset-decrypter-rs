@@ -1,6 +1,8 @@
 #[cfg(feature = "alloc")]
 use rpgm_asset_decrypter_lib::decrypt;
-use rpgm_asset_decrypter_lib::{DEFAULT_KEY, Decrypter, FileType, RPGM_HEADER, decrypt_in_place, validate_content};
+use rpgm_asset_decrypter_lib::{
+    DEFAULT_KEY, Decrypter, FileType, HEADER_LENGTH, RPGM_HEADER, decrypt_in_place, validate_content,
+};
 use std::fs::read;
 
 fn is_valid_ogg(buf: &[u8]) -> bool {
@@ -212,6 +214,10 @@ mod malformed {
         let mut file = RPGM_HEADER.to_vec();
         file.extend_from_slice(b"moov");
         file.resize(80, 0);
+        // The file ends inside the search window, so it may just be short.
+        assert_eq!(decrypt(&file, FileType::M4a), Err(Error::UnexpectedEOF));
+        // With the whole window read and no box in it, the file is not an M4A.
+        file.resize(HEADER_LENGTH * 2 + 256, 0);
         assert_eq!(decrypt(&file, FileType::M4a), Err(Error::InvalidContent));
     }
 
@@ -414,6 +420,28 @@ mod derivation {
         );
     }
 
+    // Both layouts are decoded by FFmpeg, which RPG Maker's NW.js uses.
+    #[test]
+    fn m4a_box_after_ftyp_may_have_a_64_bit_size_or_run_to_the_end() {
+        let large = |size: u64| {
+            let mut plain = m4a(28, &[(28, 1, b"mdat")]);
+            plain[36..44].copy_from_slice(&size.to_be_bytes());
+            on_disk(&plain)
+        };
+        for (size, expected) in [
+            (15, Err(Error::InvalidContent)),
+            (16, Ok(())),
+            (400 - 28, Ok(())),
+            (400 - 27, Err(Error::InvalidContent)),
+        ] {
+            assert_eq!(validate_content(&large(size), FileType::M4a), expected, "size {size}");
+        }
+
+        let to_end = m4a(28, &[(28, 0, b"moov"), (36, 108, b"mvhd")]);
+        assert_eq!(guessed_ftyp_size(&to_end), Ok(28));
+        assert_eq!(validate_content(&on_disk(&to_end), FileType::M4a), Ok(()));
+    }
+
     // The box after `ftyp` lies within 64 bytes in both fixture layouts, so the key needs no more of the file.
     #[cfg(feature = "alloc")]
     #[test]
@@ -431,7 +459,7 @@ mod derivation {
     }
 
     #[test]
-    fn m4a_without_a_box_after_ftyp_is_invalid_content() {
+    fn m4a_prefix_without_a_box_after_ftyp_is_unexpected_eof() {
         let mut truncated = RPGM_HEADER.to_vec();
         truncated.resize(32, 0);
         truncated.extend_from_slice(b"M4A isom");
@@ -439,7 +467,7 @@ mod derivation {
         for len in [32, 35, truncated.len()] {
             assert_eq!(
                 Decrypter::new().set_key_from_content(&truncated[..len], FileType::M4a),
-                Err(Error::InvalidContent),
+                Err(Error::UnexpectedEOF),
                 "len {len}"
             );
         }
@@ -593,23 +621,6 @@ mod derivation {
         }
         assert_eq!(FileType::Png.encrypted_extension(false), "rpgmvp");
         assert_eq!(FileType::Ogg.encrypted_extension(true), "ogg_");
-    }
-
-    #[cfg(feature = "serde")]
-    #[test]
-    fn errors_roundtrip_through_serde() {
-        for error in [
-            Error::KeyNotSet,
-            Error::InvalidKeyLength,
-            Error::InvalidKey,
-            Error::InvalidHeader,
-            Error::UnexpectedEOF,
-            Error::InvalidContent,
-            Error::UnsupportedExtension,
-        ] {
-            let json = serde_json::to_string(&error).unwrap();
-            assert_eq!(serde_json::from_str::<Error>(&json).unwrap(), error);
-        }
     }
 
     #[test]
@@ -815,6 +826,38 @@ mod validation {
             );
         }
         assert!(decrypt(&file[..page_end], FileType::Ogg).is_ok());
+    }
+
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn encrypting_nothing_is_rejected() {
+        let mut decrypter = Decrypter::new();
+        assert_eq!(decrypter.encrypt(&[]), Err(Error::KeyNotSet));
+        decrypter.set_key_from_str(DEFAULT_KEY).unwrap();
+        assert_eq!(decrypter.encrypt(&[]), Err(Error::UnexpectedEOF));
+        assert_eq!(
+            rpgm_asset_decrypter_lib::encrypt(&[], DEFAULT_KEY),
+            Err(Error::UnexpectedEOF)
+        );
+        assert!(decrypter.encrypt(&[0]).is_ok());
+    }
+
+    // A prefix that ends before the M4A box boundary needs more bytes; it is not a different file type.
+    #[test]
+    fn short_m4a_prefix_is_unexpected_eof() {
+        let file = read(MZ_M4A_DEFAULT).unwrap();
+        for len in 32..40 {
+            assert_eq!(
+                Decrypter::new().set_key_from_content(&file[..len], FileType::M4a),
+                Err(Error::UnexpectedEOF),
+                "len {len}"
+            );
+            assert_eq!(
+                rpgm_asset_decrypter_lib::validate_content_prefix(&file[..len], file.len() as u64, FileType::M4a),
+                Err(Error::UnexpectedEOF),
+                "len {len}"
+            );
+        }
     }
 
     #[test]

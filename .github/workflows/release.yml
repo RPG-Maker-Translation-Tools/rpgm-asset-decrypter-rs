@@ -18,6 +18,7 @@ jobs:
       github.event.workflow_run.head_branch == github.event.repository.default_branch &&
       startsWith(github.event.workflow_run.head_commit.message, 'Release v')
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     permissions:
       contents: write
       actions: read
@@ -38,8 +39,13 @@ jobs:
         run: |
           VERSION=$(python3 -c 'import tomllib; data = tomllib.load(open("Cargo.toml", "rb")); print(data["workspace"]["package"]["version"])')
           SUBJECT=${MESSAGE%%$'\n'*}
+          [[ "$SUBJECT" =~ ^Release\ v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo 'Expected Release vX.Y.Z as the commit subject'; exit 1; }
           [[ "$SUBJECT" == "Release v$VERSION" ]] || { echo "Expected release subject Release v$VERSION"; exit 1; }
           TAG="v$VERSION"
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            echo "$TAG is already released"
+            exit 0
+          fi
           cat > notes.md <<'EOF'
           Prebuilt libraries are attached. Start with the README of the part you use:
 
@@ -73,7 +79,7 @@ jobs:
               if path.is_file() and (path.name.endswith((".tar.gz", ".tar.xz", ".7z")) or path.suffix == ".whl"):
                   shutil.move(path, Path("assets") / path.name)
           PY
-          (cd assets && sha256sum *.tar.gz *.tar.xz *.7z *.whl > SHA256SUMS.txt)
+          (cd assets && sha256sum -- * > SHA256SUMS.txt)
           archives=(assets/*.tar.gz)
           wheels=(assets/*.whl)
           clis=(assets/rpgmasd-cli-*)

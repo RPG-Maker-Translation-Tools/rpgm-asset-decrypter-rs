@@ -6,11 +6,12 @@
 //! rpgmasd.validate_content(data, kind)
 //! png = rpgmasd.decrypt(data, kind)
 //! ```
+#![allow(clippy::trivially_copy_pass_by_ref)]
 
 use pyo3::{
     exceptions::{PyBufferError, PyException},
     prelude::*,
-    types::{PyBytes, PyModule, PySlice},
+    types::{PyBytes, PyMemoryView, PyModule, PySlice, PyTuple},
 };
 use rpgm_asset_decrypter_lib as core;
 
@@ -96,9 +97,7 @@ impl FileType {
 }
 
 fn view<'py>(data: &Bound<'py, PyAny>, writable: bool) -> PyResult<Bound<'py, PyAny>> {
-    let view = PyModule::import(data.py(), "builtins")?
-        .getattr("memoryview")?
-        .call1((data,))?;
+    let view = PyMemoryView::from(data)?.into_any();
     if !view.getattr("c_contiguous")?.extract::<bool>()? {
         return Err(PyBufferError::new_err("Buffer must be C-contiguous"));
     }
@@ -108,16 +107,6 @@ fn view<'py>(data: &Bound<'py, PyAny>, writable: bool) -> PyResult<Bound<'py, Py
     view.call_method1("cast", ("B",))
 }
 
-fn snapshot<'py>(data: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyBytes>> {
-    if let Ok(bytes) = data.cast::<PyBytes>() {
-        return Ok(bytes.clone());
-    }
-    view(data, false)?
-        .call_method0("tobytes")?
-        .cast_into()
-        .map_err(Into::into)
-}
-
 fn prefix<'py>(view: &Bound<'py, PyAny>, length: isize) -> PyResult<Bound<'py, PyBytes>> {
     view.get_item(PySlice::new(view.py(), 0, length, 1))?
         .call_method0("tobytes")?
@@ -125,50 +114,53 @@ fn prefix<'py>(view: &Bound<'py, PyAny>, length: isize) -> PyResult<Bound<'py, P
         .map_err(Into::into)
 }
 
-// Two complete maximal Ogg pages fit in this prefix; PNG and M4A need less.
-const KEY_PREFIX_LENGTH: isize = 131_072;
-
 fn derive(inner: &mut core::Decrypter, data: &Bound<'_, PyAny>, file_type: FileType) -> PyResult<String> {
     let view = view(data, false)?;
-    let length = match file_type {
-        FileType::Png => 32,
-        FileType::Ogg => KEY_PREFIX_LENGTH,
-        FileType::M4a => 288,
-    };
-    let bytes = prefix(&view, length)?;
+    let bytes = prefix(&view, file_type.inner().key_prefix_len() as isize)?;
     inner
         .set_key_from_content(bytes.as_bytes(), file_type.inner())
         .map(str::to_owned)
         .map_err(error)
 }
 
+/// Joins `parts` into one `bytes`, copying each part once. `join` takes any buffer, so views of the input need no copy.
+fn join<'py>(py: Python<'py>, parts: &[&Bound<'py, PyAny>]) -> PyResult<Bound<'py, PyBytes>> {
+    PyBytes::new(py, b"")
+        .call_method1("join", (PyTuple::new(py, parts)?,))?
+        .cast_into()
+        .map_err(Into::into)
+}
+
 fn copy_output<'py>(inner: &core::Decrypter, data: &Bound<'py, PyAny>, decrypt: bool) -> PyResult<Bound<'py, PyBytes>> {
     if inner.key().is_none() {
         return Err(error(core::Error::KeyNotSet));
     }
-    let input = snapshot(data)?;
-    let bytes = input.as_bytes();
+    let py = data.py();
+    let view = view(data, false)?;
+    // Only the first bytes change; the rest is a view of the input.
+    let mut head = [0; 32];
+    let start = if decrypt { 32 } else { 16 };
+    let prefix = prefix(&view, start)?;
+    let length = prefix.as_bytes().len();
+    head[..length].copy_from_slice(prefix.as_bytes());
+    let rest = view.get_item(PySlice::new(py, start, isize::MAX, 1))?;
     if decrypt {
-        let mut head = [0; 32];
-        let length = bytes.len().min(head.len());
-        head[..length].copy_from_slice(&bytes[..length]);
         let plain = inner.decrypt_in_place(&mut head[..length]).map_err(error)?;
-        PyBytes::new_with(data.py(), bytes.len() - core::HEADER_LENGTH, |out| {
-            out.copy_from_slice(&bytes[core::HEADER_LENGTH..]);
-            out[..plain.len()].copy_from_slice(plain);
-            Ok(())
-        })
+        join(py, &[PyBytes::new(py, plain).as_any(), &rest])
     } else {
-        let length = bytes
-            .len()
-            .checked_add(core::HEADER_LENGTH)
-            .filter(|&length| isize::try_from(length).is_ok())
-            .ok_or_else(|| pyo3::exceptions::PyOverflowError::new_err("Asset is too large"))?;
-        PyBytes::new_with(data.py(), length, |out| {
-            out[..core::HEADER_LENGTH].copy_from_slice(core::RPGM_HEADER);
-            out[core::HEADER_LENGTH..].copy_from_slice(bytes);
-            inner.encrypt_in_place(&mut out[core::HEADER_LENGTH..]).map_err(error)
-        })
+        // Nothing to encrypt, and a header-only file can't be decrypted.
+        if length == 0 {
+            return Err(error(core::Error::UnexpectedEOF));
+        }
+        inner.encrypt_in_place(&mut head[..length]).map_err(error)?;
+        join(
+            py,
+            &[
+                PyBytes::new(py, core::RPGM_HEADER).as_any(),
+                PyBytes::new(py, &head[..length]).as_any(),
+                &rest,
+            ],
+        )
     }
 }
 
@@ -276,17 +268,14 @@ fn validate_content(file_content: &Bound<'_, PyAny>, file_type: FileType) -> PyR
     } else {
         let view = view(file_content, false)?;
         let total_len = view.len()? as u64;
-        let length = match file_type {
-            FileType::Png => 45,
-            FileType::Ogg => KEY_PREFIX_LENGTH,
-            FileType::M4a => 288,
-        };
+        let length = file_type.inner().validate_prefix_len() as isize;
         (prefix(&view, length)?, total_len)
     };
     core::validate_content_prefix(bytes.as_bytes(), total_len, file_type.inner()).map_err(error)
 }
 
 #[pymodule(gil_used = true)]
+#[allow(clippy::used_underscore_items)]
 fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<FileType>()?;
     module.add_class::<Decrypter>()?;

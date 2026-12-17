@@ -18,7 +18,6 @@ static RPGMASD_NORETURN void test_panic_handler(void) {
 }
 
 int main(void) {
-    CHECK(!rpgmasd_set_allocator(NULL, NULL));
     rpgmasd_set_panic_handler(test_panic_handler);
     rpgmasd_set_panic_handler(NULL);
 

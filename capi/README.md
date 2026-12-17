@@ -37,11 +37,6 @@ M4A recovery guesses bytes 8 through 15. For exact recovery, supply the project 
 
 Build with `cargo build --release --no-default-features -p rpgmasd-capi`. The library uses caller-provided buffers and needs no allocator. For targets without prebuilt `core`, use nightly with `rust-src` and add `-Zbuild-std=core --target <triple>`.
 
-Call `rpgmasd_set_allocator(host_alloc, host_free)` before any other library call to use a custom allocator in either build. It returns `true` once and `false` for a missing callback or repeated registration. With `std`, the system allocator is the default. Serialize registration and finish it before any thread uses the Rust global allocator. No allocations may be outstanding. Both callbacks must remain valid for the life of the process, work on every calling thread and never unwind or reenter the library.
-
-- `uint8_t *host_alloc(size_t size, size_t align)` (`RpgmasdAllocFn`) returns at least `size` writable bytes aligned to `align`, or `NULL` on failure. Live allocations must not overlap.
-- `void host_free(uint8_t *ptr, size_t size, size_t align)` (`RpgmasdFreeFn`) receives the original pointer, size and alignment.
-
 With `std`, `rpgmasd_set_panic_handler` does nothing. Without `std`, pass a `void host_panic(void)` callback (`RpgmasdPanicFn`) or `NULL` to restore the default. Synchronize handler changes with all library calls and other handler changes. Handlers must remain valid for the life of the process and never return, unwind or reenter the library. The default calls `abort()` on hosted targets and spins on bare metal (`target_os = "none"`).
 
 The API is documented on its declarations in the `rpgmasd/rpgmasd.h` header.
