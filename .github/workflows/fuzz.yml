@@ -39,7 +39,7 @@ jobs:
         target: [decrypt, capi]
     env:
       FUZZ_WORK: ${{ github.workspace }}/fuzz-work
-      RUSTFLAGS: -Ctarget-cpu=native
+      RUSTFLAGS: -Ctarget-cpu=x86-64-v3
     steps:
       - uses: actions/checkout@v7
         with:
