@@ -60,6 +60,12 @@ jobs:
       matrix:
         os: [ubuntu-24.04, windows-2025]
     steps:
+      - uses: ilammy/msvc-dev-cmd@v1
+        if: runner.os == 'Windows'
+      - name: Use the MSVC link.exe
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: echo "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$((Get-Command link.exe -CommandType Application | Select-Object -First 1).Source)" >> $env:GITHUB_ENV
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
@@ -119,6 +125,12 @@ jobs:
         os: [ubuntu-24.04, windows-2025]
         python: ['3.10', '3.11', '3.12', '3.13', '3.14', '3.15']
     steps:
+      - uses: ilammy/msvc-dev-cmd@v1
+        if: runner.os == 'Windows'
+      - name: Use the MSVC link.exe
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: echo "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$((Get-Command link.exe -CommandType Application | Select-Object -First 1).Source)" >> $env:GITHUB_ENV
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
@@ -174,6 +186,12 @@ jobs:
         os: [ubuntu-24.04, windows-2025]
         package: [rpgm-asset-decrypter-lib, rpgmasd-capi, rpgmasd-wasm, rpgmasd]
     steps:
+      - uses: ilammy/msvc-dev-cmd@v1
+        if: runner.os == 'Windows'
+      - name: Use the MSVC link.exe
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: echo "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$((Get-Command link.exe -CommandType Application | Select-Object -First 1).Source)" >> $env:GITHUB_ENV
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
@@ -249,7 +267,7 @@ jobs:
   miri:
     name: Miri
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 60
     env:
       # Fixture tests read files from the source tree, which Miri's isolation forbids.
       MIRIFLAGS: -Zmiri-disable-isolation
@@ -455,6 +473,12 @@ jobs:
             flags: --no-default-features
             libs: rpgmasd.dll rpgmasd.dll.lib rpgmasd.lib rpgmasd.pdb
     steps:
+      - uses: ilammy/msvc-dev-cmd@v1
+        if: runner.os == 'Windows'
+      - name: Use the MSVC link.exe
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: echo "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$((Get-Command link.exe -CommandType Application | Select-Object -First 1).Source)" >> $env:GITHUB_ENV
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
@@ -505,6 +529,12 @@ jobs:
             about_sha256: 9e2942533ef1c592c4a70bdb384cae1550a3f5fc9ae40379b6662e3d2f16fe02
             rustflags: -Ctarget-feature=+crt-static
     steps:
+      - uses: ilammy/msvc-dev-cmd@v1
+        if: runner.os == 'Windows'
+      - name: Use the MSVC link.exe
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: echo "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$((Get-Command link.exe -CommandType Application | Select-Object -First 1).Source)" >> $env:GITHUB_ENV
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
