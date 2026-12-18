@@ -97,7 +97,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/python-source"
           tar -xzf target/python-dist/*.tar.gz -C "$RUNNER_TEMP/python-source"
           cd "$RUNNER_TEMP/python-source"/*
-          python -m pip install --no-index .
+          python -m pip install --no-index --no-build-isolation .
           cd "$RUNNER_TEMP"
           python -I -m unittest discover -s "$GITHUB_WORKSPACE/python/tests" -v
       - uses: actions/upload-artifact@v7
