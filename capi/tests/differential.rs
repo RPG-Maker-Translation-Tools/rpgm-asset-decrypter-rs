@@ -1,5 +1,3 @@
-//! The C ABI and the Rust API must agree on every input, and both must match [`reference_payload`], which states the
-//! format directly: the first 16 bytes of a payload are`XORed`d with the key, and the rest is stored as it is.
 use proptest::{collection::vec, prelude::*, sample::select, test_runner::Config as ProptestConfig};
 use rpgm_asset_decrypter_lib::{Error, FileType, HEADER_LENGTH, RPGM_HEADER, decrypt_in_place, encrypt_in_place};
 use rpgmasd::{
@@ -62,11 +60,11 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(if cfg!(miri) { 4 } else { 256 }))]
 
     // Encrypting in place gives the same result through the C ABI and the Rust API, and both match the reference.
-    // The key is valid, so all of them always succeed, whatever the content.
+    // The key is valid and the content is not empty, so all of them always succeed, whatever the content.
     #[test]
     fn encrypt_in_place_agrees_across_the_c_abi_and_the_rust_api(
         key in any::<[u8; 16]>(),
-        plain in vec(any::<u8>(), 0..256),
+        plain in vec(any::<u8>(), 1..256),
     ) {
         let key_hex = key_hex(&key);
         let key_c = CString::new(key_hex.as_bytes()).unwrap();
@@ -126,15 +124,9 @@ proptest! {
             prop_assert_eq!(&framed[..HEADER_LENGTH], RPGM_HEADER);
             prop_assert_eq!(&framed[HEADER_LENGTH..], &c[..]);
 
-            // A header with no payload is not decryptable.
-            let expected = if plain.is_empty() {
-                RpgmasdStatus::UnexpectedEof
-            } else {
-                RpgmasdStatus::Ok
-            };
             prop_assert_eq!(
                 rpgmasd_decrypter_decrypt_in_place(slot.as_ptr(), framed.as_mut_ptr(), framed.len()),
-                expected
+                RpgmasdStatus::Ok
             );
             prop_assert_eq!(&framed[HEADER_LENGTH..], &plain[..]);
         }
@@ -143,7 +135,7 @@ proptest! {
     // Framed input is accepted by the C ABI exactly when the Rust API accepts it, and the bytes after the header agree.
     // Arbitrary bodies are almost never accepted, so half of the cases are a valid encrypted PNG, to reach that branch.
     #[test]
-    #[allow(clippy::option_if_let_else, reason = "Keep the existing explicit API and format-oriented organization.")]
+    #[allow(clippy::option_if_let_else)]
     fn decrypt_in_place_agrees_across_the_c_abi_and_the_rust_api(
         (code, file_type) in file_types(),
         body in vec(any::<u8>(), 0..512),

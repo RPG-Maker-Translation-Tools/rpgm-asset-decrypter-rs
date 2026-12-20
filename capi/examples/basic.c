@@ -2,7 +2,6 @@
 
 #include <stdio.h>
 #include <stdlib.h>
-#include <string.h>
 
 static uint8_t* read_file(const char* path, size_t* size) {
     FILE* file = fopen(path, "rb");
@@ -31,16 +30,13 @@ static bool save(const char* path, const uint8_t* bytes, size_t size) {
 }
 
 static bool convert(uint8_t* bytes, size_t size, const char* png, const char* asset) {
-    uint8_t header[RPGMASD_HEADER_LENGTH];
-    if (size < sizeof header + 16 || rpgmasd_header(header) != RPGMASD_STATUS_OK ||
-        memcmp(bytes, header, sizeof header) != 0)
-        return false;
-    if (rpgmasd_decrypt_asset_in_place(bytes, size, RPGMASD_FILE_TYPE_PNG) != RPGMASD_STATUS_OK)
+    if (rpgmasd_validate_content(bytes, size, RPGMASD_FILE_TYPE_PNG) != RPGMASD_STATUS_OK ||
+        rpgmasd_decrypt_asset_in_place(bytes, size, RPGMASD_FILE_TYPE_PNG) != RPGMASD_STATUS_OK)
         return false;
 
-    uint8_t* plain = bytes + sizeof header;
-    size_t length = size - sizeof header;
-    if (memcmp(plain, "\x89PNG\r\n\x1a\n", 8) != 0 || !save(png, plain, length))
+    uint8_t* plain = bytes + RPGMASD_HEADER_LENGTH;
+    size_t length = size - RPGMASD_HEADER_LENGTH;
+    if (!save(png, plain, length))
         return false;
 
     // Reuse the original header and encrypt the payload for a project with an empty key.

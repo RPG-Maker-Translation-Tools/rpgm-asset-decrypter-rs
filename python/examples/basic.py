@@ -10,7 +10,6 @@ asset = Path(sys.argv[1]).read_bytes()
 kind = rpgmasd.FileType.from_extension(".rpgmvp")
 rpgmasd.validate_content(asset, kind)
 plain = rpgmasd.decrypt(asset, kind)
-kind.check_plain(plain)
 with open(sys.argv[2], "xb") as png:
     png.write(plain)
 

@@ -21,8 +21,6 @@ VARIANTS = [
 
 class Bindings(unittest.TestCase):
     def test_distribution(self):
-        from rpgmasd.rpgmasd import Decrypter
-        self.assertIs(Decrypter, api.Decrypter)
         distribution = importlib.metadata.distribution("rpgmasd")
         files = {str(path) for path in distribution.files}
         self.assertIn("rpgmasd/__init__.pyi", files)
@@ -94,7 +92,8 @@ class Bindings(unittest.TestCase):
     def test_buffers_and_streaming(self):
         decrypter = api.Decrypter()
         decrypter.set_key_from_str(api.DEFAULT_KEY)
-        for length in (0, 1, 15, 16, 17, 100):
+        decrypter.xor_header(bytearray())
+        for length in (1, 15, 16, 17, 100):
             plain = bytes(range(length))
             for source in (plain, bytearray(plain), memoryview(plain)):
                 self.assertEqual(decrypter.encrypt(source), api.encrypt(plain, api.DEFAULT_KEY))
@@ -153,6 +152,9 @@ class Bindings(unittest.TestCase):
                 decrypter.decrypt_in_place(payload)
             self.assertEqual(payload, original)
         decrypter.set_key_from_str(api.DEFAULT_KEY)
+        for empty in (b"", bytearray(), memoryview(b"")):
+            with self.assertRaises(api.UnexpectedEOFError):
+                decrypter.encrypt(empty)
         for action in (lambda: decrypter.set_key_from_str("bad"),
                        lambda: decrypter.set_key_from_content(b"bad", api.FileType.Png)):
             with self.assertRaises(api.RpgmasdError):

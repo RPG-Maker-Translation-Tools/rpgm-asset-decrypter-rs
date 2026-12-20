@@ -1,6 +1,3 @@
-//! The C ABI's error paths and its less common success paths, from Rust. `c_api.c` covers the usual flow in C; these cover
-//! null pointers, short buffers, unknown file types and keys that don't fit, where the coverage tool can see them.
-
 use rpgm_asset_decrypter_lib::{RPGM_HEADER, encrypt};
 use rpgmasd::{
     RPGMASD_DECRYPTER_ALIGN, RPGMASD_DECRYPTER_SIZE, RPGMASD_FILE_TYPE_M4A, RPGMASD_FILE_TYPE_OGG,
@@ -9,6 +6,7 @@ use rpgmasd::{
     rpgmasd_decrypter_encrypt_in_place, rpgmasd_decrypter_encrypt_into, rpgmasd_decrypter_init, rpgmasd_decrypter_key,
     rpgmasd_decrypter_set_key_from_content, rpgmasd_decrypter_set_key_from_str, rpgmasd_decrypter_size,
     rpgmasd_decrypter_xor_header, rpgmasd_default_key, rpgmasd_encrypt_asset_in_place, rpgmasd_header,
+    rpgmasd_set_panic_handler, rpgmasd_validate_content,
 };
 use std::{
     ffi::{CStr, c_char},
@@ -356,10 +354,6 @@ fn decrypting_refuses_null_unknown_types_and_missing_keys() {
 }
 
 #[test]
-#[allow(
-    clippy::cast_possible_truncation,
-    reason = "Fixture values are bounded or intentionally reduced to wire-format bytes."
-)]
 fn encrypting_in_place_needs_a_key() {
     let mut data = png();
     let unset = initialized();
@@ -455,10 +449,6 @@ fn in_place_entry_points_refuse_null_data_and_keep_the_key() {
 }
 
 #[test]
-#[allow(
-    clippy::cast_possible_truncation,
-    reason = "Fixture values are bounded or intentionally reduced to wire-format bytes."
-)]
 fn encrypt_into_writes_the_header_and_the_payload_and_reports_its_length() {
     let plain = png();
     let storage = keyed();
@@ -630,6 +620,10 @@ fn c_entry_points_refuse_lengths_above_isize_max_without_reading_or_writing() {
             ),
             RpgmasdStatus::BufferTooSmall
         );
+        assert_eq!(
+            rpgmasd_validate_content(plain.as_ptr(), too_large, RPGMASD_FILE_TYPE_PNG),
+            RpgmasdStatus::BufferTooSmall
+        );
     }
 }
 
@@ -653,6 +647,30 @@ fn a_failed_encrypt_into_leaves_the_output_alone() {
                 std::ptr::addr_of_mut!(out_len),
             ),
             RpgmasdStatus::KeyNotSet
+        );
+    }
+    assert_eq!(out_len, 0);
+    assert!(out.iter().all(|&byte| byte == 0xaa));
+}
+
+#[test]
+fn encrypt_into_rejects_empty_data_and_leaves_the_output_alone() {
+    let decrypter = keyed();
+    let mut out = vec![0xaau8; RPGMASD_HEADER_LENGTH];
+    let mut out_len = 0usize;
+
+    // SAFETY: `data` is never read for zero bytes, and `out` is writable for its length.
+    unsafe {
+        assert_eq!(
+            rpgmasd_decrypter_encrypt_into(
+                decrypter.as_ptr(),
+                out.as_ptr(),
+                0,
+                out.as_mut_ptr(),
+                RPGMASD_HEADER_LENGTH,
+                std::ptr::addr_of_mut!(out_len),
+            ),
+            RpgmasdStatus::UnexpectedEof
         );
     }
     assert_eq!(out_len, 0);
@@ -768,4 +786,52 @@ fn the_default_key_is_the_empty_key_hash() {
     let key = unsafe { CStr::from_ptr(rpgmasd_default_key()) };
 
     assert_eq!(key.to_str(), Ok("d41d8cd98f00b204e9800998ecf8427e"));
+}
+
+#[test]
+fn panic_handler_accepts_a_function_and_null() {
+    unsafe extern "C" fn host_panic() -> ! {
+        std::process::abort()
+    }
+
+    // SAFETY: `host_panic` never returns or unwinds, and `None` clears the handler.
+    unsafe {
+        rpgmasd_set_panic_handler(Some(host_panic));
+        rpgmasd_set_panic_handler(None);
+    }
+}
+
+#[test]
+fn validate_content_checks_arguments_and_file_fields() {
+    let valid_png = encrypt(&png(), KEY).unwrap();
+    let mut bad_png = valid_png.clone();
+    bad_png[40] = 0;
+
+    // SAFETY: all non-null pointers are readable for their lengths; null is refused before dereferencing.
+    unsafe {
+        assert_eq!(
+            rpgmasd_validate_content(std::ptr::null(), valid_png.len(), RPGMASD_FILE_TYPE_PNG),
+            RpgmasdStatus::NullArgument
+        );
+        assert_eq!(
+            rpgmasd_validate_content(valid_png.as_ptr(), valid_png.len(), 9),
+            RpgmasdStatus::InvalidFileType
+        );
+        assert_eq!(
+            rpgmasd_validate_content(b"nope".as_ptr(), 4, RPGMASD_FILE_TYPE_PNG),
+            RpgmasdStatus::InvalidHeader
+        );
+        assert_eq!(
+            rpgmasd_validate_content(valid_png.as_ptr(), 40, RPGMASD_FILE_TYPE_PNG),
+            RpgmasdStatus::UnexpectedEof
+        );
+        assert_eq!(
+            rpgmasd_validate_content(bad_png.as_ptr(), bad_png.len(), RPGMASD_FILE_TYPE_PNG),
+            RpgmasdStatus::InvalidContent
+        );
+        assert_eq!(
+            rpgmasd_validate_content(valid_png.as_ptr(), valid_png.len(), RPGMASD_FILE_TYPE_PNG),
+            RpgmasdStatus::Ok
+        );
+    }
 }

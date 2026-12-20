@@ -1,13 +1,10 @@
-#![allow(
-    clippy::cast_possible_truncation,
-    reason = "Fixture values are bounded or intentionally reduced to wire-format bytes."
-)]
 #[cfg(feature = "alloc")]
 use proptest::{array::uniform4, collection::vec, sample::select};
 use proptest::{prelude::*, test_runner::Config as ProptestConfig};
 use rpgm_asset_decrypter_lib::{Decrypter, Error};
 #[cfg(feature = "alloc")]
 use rpgm_asset_decrypter_lib::{FileType, RPGM_HEADER, decrypt, decrypt_in_place};
+#[cfg(feature = "alloc")]
 use std::fmt::Write as _;
 
 #[cfg(feature = "alloc")]

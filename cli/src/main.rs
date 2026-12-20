@@ -1,9 +1,7 @@
-#![allow(clippy::cast_possible_truncation)]
-
 use anyhow::{Result, bail};
 use asset_decrypter::{
     DECRYPTED_ASSET_EXTS, Decrypter, ENCRYPTED_ASSET_EXTS, FileType, HEADER_LENGTH, M4A_EXT, OGG_EXT, PNG_EXT,
-    RPGM_HEADER,
+    RPGM_HEADER, validate_content_prefix,
 };
 use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::{Value, from_str};
@@ -85,6 +83,14 @@ fn matching_extension(path: &Path, allowed: &[&'static str]) -> Option<&'static 
         .find(|candidate| candidate.eq_ignore_ascii_case(extension))
 }
 
+// `decrypt_file` reads this much at once, which also spares small files a second read.
+const PREFIX_LENGTH: usize = 256 * 1024;
+const _: () = assert!(
+    PREFIX_LENGTH >= FileType::Png.validate_prefix_len()
+        && PREFIX_LENGTH >= FileType::Ogg.validate_prefix_len()
+        && PREFIX_LENGTH >= FileType::M4a.validate_prefix_len()
+);
+
 /// `name` in lowercase, for matching without case. Unlike [`str::to_lowercase`], a `Σ` lowers the same wherever it is.
 fn fold_case(name: &str) -> String {
     let mut folded = String::with_capacity(name.len());
@@ -114,6 +120,9 @@ struct Processor<'a> {
     global_key_set: bool,
     overwrite: bool,
     claimed_outputs: HashSet<OsString>,
+    /// Count of written files that don't look like their type, and the first of them.
+    suspicious: usize,
+    first_suspicious: Option<PathBuf>,
 }
 
 impl<'a> Processor<'a> {
@@ -141,7 +150,6 @@ impl<'a> Processor<'a> {
             bail!("--engine argument is not specified.");
         }
 
-        #[allow(clippy::or_fun_call)]
         // Path::new is free, so the eager unwrap_or costs nothing.
         let output_dir = match (&cli.output_dir, &cli.file) {
             (Some(dir), _) => dir.as_path(),
@@ -149,7 +157,7 @@ impl<'a> Processor<'a> {
             (None, Some(file)) => file
                 .parent()
                 .filter(|parent| !parent.as_os_str().is_empty())
-                .unwrap_or(Path::new(".")),
+                .unwrap_or_else(|| Path::new(".")),
             (None, None) => cli.input_dir.as_path(),
         };
 
@@ -163,32 +171,32 @@ impl<'a> Processor<'a> {
             global_key_set: cli.key.is_some(),
             overwrite: cli.overwrite,
             claimed_outputs: HashSet::new(),
+            suspicious: 0,
+            first_suspicious: None,
         })
     }
 
-    /// Records `output` as written by this run. Two inputs mapping to one output is an error, even with `--overwrite`.
-    fn claim_output(&mut self, output: &Path) -> Result<()> {
+    /// Two inputs mapping to one output is an error, even with `--overwrite`. Returns the key to insert into
+    /// `claimed_outputs` once `output` is written or skipped, so a broken input doesn't block a good one.
+    fn unclaimed_output(&self, output: &Path) -> Result<OsString> {
         // Names match without case on every platform, so `Foo.png` and `foo.png` are one file.
         // Only valid UTF-8 is folded. Lossy conversion would merge different non-UTF-8 names into one key.
         let key = output.as_os_str().to_str().map_or_else(
             || output.as_os_str().to_os_string(),
             |name| OsString::from(fold_case(name)),
         );
-        if !self.claimed_outputs.insert(key) {
+        if self.claimed_outputs.contains(&key) {
             bail!(
                 "{} is also produced by another input file in this run.",
                 output.display()
             );
         }
-        Ok(())
+        Ok(key)
     }
 
     /// `extension` must be the canonical spelling returned by [`matching_extension`].
     /// Returns `Ok(false)` if skipped because the output already exists.
     fn decrypt_file(&mut self, file: &Path, extension: &str) -> Result<bool> {
-        // Two complete Ogg pages fit in 256 KiB; PNG/M4A need less, and a keyed run needs only 32 bytes.
-        const PREFIX_LENGTH: usize = 256 * 1024;
-
         // `Path::extension` is `Some` only if `Path::file_name` is, and callers only pass paths with an extension.
         let file_name = unsafe { file.file_name().unwrap_unchecked() };
 
@@ -198,12 +206,15 @@ impl<'a> Processor<'a> {
             .output_dir
             .join(file_name)
             .with_extension(file_type.decrypted_extension());
-        self.claim_output(&output)?;
+        let claim = self.unclaimed_output(&output)?;
         if !self.overwrite && output.exists() {
+            self.claimed_outputs.insert(claim);
             return Ok(false);
         }
 
         let mut input = File::open(file)?;
+        // Content checks only warn: the file is written anyway.
+        let mut looks_valid = true;
         let mut prefix = if self.global_key_set {
             let mut buf = Vec::with_capacity(HEADER_LENGTH * 2);
             Read::by_ref(&mut input)
@@ -211,11 +222,12 @@ impl<'a> Processor<'a> {
                 .read_to_end(&mut buf)?;
             buf
         } else {
-            let file_len = input.metadata()?.len() as usize;
-            let mut buf = Vec::with_capacity(PREFIX_LENGTH.min(file_len));
+            let file_len = input.metadata()?.len();
+            let mut buf = Vec::with_capacity(PREFIX_LENGTH.min(file_len as usize));
             Read::by_ref(&mut input)
                 .take(PREFIX_LENGTH as u64)
                 .read_to_end(&mut buf)?;
+            looks_valid = validate_content_prefix(&buf, file_len, file_type).is_ok();
             self.decrypter.set_key_from_content(&buf, file_type)?;
             buf
         };
@@ -223,11 +235,8 @@ impl<'a> Processor<'a> {
         let decrypted = self.decrypter.decrypt_in_place(&mut prefix)?;
 
         // Without `--key` the key is derived from the same header this check reads, so it can only fail with `--key`.
-        if self.global_key_set && file_type.check_plain(decrypted).is_err() {
-            bail!(
-                "Decrypted {file_type} file has invalid signature. Check if you supplied correct key in `--key` \
-                 argument."
-            );
+        if self.global_key_set {
+            looks_valid = file_type.check_plain(decrypted).is_ok();
         }
 
         // Create first: if creating fails (e.g. read-only output), the existing file is left alone.
@@ -238,6 +247,11 @@ impl<'a> Processor<'a> {
                 .write_all(decrypted)
                 .and_then(|()| copy(&mut input, output_file).map(|_| ()))
         })?;
+        self.claimed_outputs.insert(claim);
+        if !looks_valid {
+            self.suspicious += 1;
+            self.first_suspicious.get_or_insert_with(|| file.to_path_buf());
+        }
 
         Ok(true)
     }
@@ -256,8 +270,9 @@ impl<'a> Processor<'a> {
         };
         let new_extension = file_type.encrypted_extension(matches!(self.engine, Engine::MZ));
         let output = self.output_dir.join(file_name).with_extension(new_extension);
-        self.claim_output(&output)?;
+        let claim = self.unclaimed_output(&output)?;
         if !self.overwrite && output.exists() {
+            self.claimed_outputs.insert(claim);
             return Ok(false);
         }
 
@@ -272,6 +287,11 @@ impl<'a> Processor<'a> {
             head_len += read;
         }
 
+        // An empty payload encrypts to a bare header, which `decrypt` rejects.
+        if head_len == 0 {
+            bail!("File is empty.");
+        }
+
         self.decrypter.encrypt_in_place(&mut head[..head_len])?;
         create_with(&output, |output_file| {
             output_file
@@ -279,6 +299,7 @@ impl<'a> Processor<'a> {
                 .and_then(|()| output_file.write_all(&head[..head_len]))
                 .and_then(|()| copy(&mut input, output_file).map(|_| ()))
         })?;
+        self.claimed_outputs.insert(claim);
 
         Ok(true)
     }
@@ -300,21 +321,22 @@ impl<'a> Processor<'a> {
                 Some(key) => key,
                 None => bail!("`encryptionKey` not found in System.json. The game is probably not encrypted."),
             };
+            self.decrypter.set_key_from_str(key)?;
 
             println!("Encryption key: {key}");
         } else if let Some(extension) = matching_extension(file_path, ENCRYPTED_ASSET_EXTS) {
-            // Two complete Ogg pages fit in 256 KiB (a page is at most about 65 KB). A PNG key needs only 45 bytes.
-            const PREFIX_LENGTH: usize = 256 * 1024;
             // `extension` is one of `ENCRYPTED_ASSET_EXTS`, which all have a file type.
             let file_type = FileType::try_from(extension).unwrap();
             // The M4A key is partly guessed, so it may not be the project key.
             if file_type.is_m4a() {
                 bail!("M4A keys are guessed, so they can't be extracted. Use a PNG or OGG file, or `System.json`.");
             }
-            let mut prefix = Vec::with_capacity(PREFIX_LENGTH);
-            File::open(file_path)?
-                .take(PREFIX_LENGTH as u64)
-                .read_to_end(&mut prefix)?;
+            let input = File::open(file_path)?;
+            let file_len = input.metadata()?.len();
+            let prefix_len = file_type.validate_prefix_len();
+            let mut prefix = Vec::with_capacity(prefix_len.min(file_len as usize));
+            input.take(prefix_len as u64).read_to_end(&mut prefix)?;
+            validate_content_prefix(&prefix, file_len, file_type)?;
             let key = self.decrypter.set_key_from_content(&prefix, file_type)?;
             println!("Encryption key: {key}");
         } else {
@@ -364,6 +386,9 @@ impl<'a> Processor<'a> {
             let Some(extension) = matching_extension(&path, allowed_extensions) else {
                 continue;
             };
+            if !path.is_file() {
+                continue;
+            }
 
             // A single broken file shouldn't throw away the rest of the batch.
             let result = if self.command == Command::Decrypt {
@@ -384,6 +409,15 @@ impl<'a> Processor<'a> {
         println!("Processed {processed} file(s), skipped {skipped}.");
         if skipped > 0 {
             println!("Use --overwrite to overwrite skipped files.");
+        }
+
+        if let Some(first) = &self.first_suspicious {
+            eprintln!(
+                "Warning: {} decrypted file(s) don't look like valid data, such as {}. The key may be wrong, or the \
+                 file corrupted or misnamed.",
+                self.suspicious,
+                first.display()
+            );
         }
 
         if failed > 0 {

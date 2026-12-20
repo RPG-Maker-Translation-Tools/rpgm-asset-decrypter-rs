@@ -1,10 +1,14 @@
 //! Each operation produces a new `Uint8Array`. The error variant is available as `Error.name`.
-
-#![allow(clippy::cast_possible_truncation)]
+//!
+//! ```js
+//! api.validateContent(asset, api.FileType.Png);
+//! const png = api.decryptAsset(asset, api.FileType.Png);
+//! ```
+#![allow(clippy::float_cmp, clippy::needless_pass_by_value)]
 
 use rpgm_asset_decrypter_lib::{
     DEFAULT_KEY, Decrypter as InnerDecrypter, Error as InnerError, FileType as InnerFileType, HEADER_LENGTH,
-    RPGM_HEADER, validate_content,
+    RPGM_HEADER, validate_content_prefix,
 };
 use wasm_bindgen::prelude::*;
 
@@ -39,33 +43,35 @@ extern "C" {
     #[wasm_bindgen(js_name = Uint8Array, typescript_type = "Uint8Array")]
     pub type JsUint8Array;
 
-    #[wasm_bindgen(constructor, js_class = "Uint8Array")]
-    fn new_with_length(length: u32) -> JsUint8Array;
+    #[wasm_bindgen(catch, constructor, js_class = "Uint8Array")]
+    fn new_with_length(length: u32) -> Result<JsUint8Array, JsValue>;
 
-    #[wasm_bindgen(method, js_class = "Uint8Array")]
-    fn set(this: &JsUint8Array, source: &[u8], offset: u32);
+    #[wasm_bindgen(catch, method, js_class = "Uint8Array")]
+    fn set(this: &JsUint8Array, source: &[u8], offset: u32) -> Result<(), JsValue>;
 
     /// Copies a JS array on the JS side.
-    #[wasm_bindgen(method, js_class = "Uint8Array", js_name = set)]
-    fn set_array(this: &JsUint8Array, source: &JsUint8Array, offset: u32);
+    #[wasm_bindgen(catch, method, js_class = "Uint8Array", js_name = set)]
+    fn set_array(this: &JsUint8Array, source: &JsUint8Array, offset: u32) -> Result<(), JsValue>;
 
-    #[wasm_bindgen(method, getter, js_class = "Uint8Array")]
-    fn length(this: &JsUint8Array) -> u32;
+    #[wasm_bindgen(catch, method, getter, js_class = "Uint8Array")]
+    fn length(this: &JsUint8Array) -> Result<u32, JsValue>;
 
     // `catch`: a non-`Uint8Array` argument must not unwind past Rust and leave the `Decrypter` borrowed.
     /// Copies `start..end`, clamped to the array's length, into wasm memory.
     #[wasm_bindgen(catch, method, js_class = "Uint8Array", js_name = subarray)]
-    fn copy_range(this: &JsUint8Array, start: u32, end: u32) -> Result<Vec<u8>, JsValue>;
+    fn copy_range_unchecked(this: &JsUint8Array, start: u32, end: u32) -> Result<Vec<u8>, JsValue>;
+
+    #[wasm_bindgen(catch, method, getter, js_class = "Uint8Array", js_name = BYTES_PER_ELEMENT)]
+    fn bytes_per_element(this: &JsUint8Array) -> Result<JsValue, JsValue>;
 
     #[wasm_bindgen(catch, method, js_class = "Uint8Array")]
     fn subarray(this: &JsUint8Array, start: u32) -> Result<JsUint8Array, JsValue>;
 
     /// Always copies, unlike `slice`, which returns a view for a Node.js `Buffer`.
-    #[wasm_bindgen(constructor, js_class = "Uint8Array")]
-    fn new_copy(source: &JsUint8Array) -> JsUint8Array;
+    #[wasm_bindgen(catch, constructor, js_class = "Uint8Array")]
+    fn new_copy(source: &JsUint8Array) -> Result<JsUint8Array, JsValue>;
 }
 
-#[allow(clippy::float_cmp)] // wasm-bindgen uses exact comparisons for numeric enum discriminants.
 mod file_type {
     use super::wasm_bindgen;
 
@@ -113,13 +119,12 @@ fn named_error(name: &str, message: &str) -> JsValue {
 }
 
 // Passed to map_err by value.
-#[allow(clippy::needless_pass_by_value)]
 fn to_js_error(error: InnerError) -> JsValue {
     named_error(error_name(&error), &error.to_string())
 }
 
 // Validated inside Rust so a bad JS value drops any wasm `Vec<u8>` buffer and `WasmRefCell` borrow cleanly.
-#[allow(clippy::float_cmp, clippy::needless_pass_by_value)]
+#[allow(clippy::float_cmp)]
 fn parse_file_type(file_type: JsValue) -> Result<InnerFileType, JsValue> {
     if let Some(code) = file_type.as_f64() {
         if code == 0.0 {
@@ -138,8 +143,14 @@ fn parse_file_type(file_type: JsValue) -> Result<InnerFileType, JsValue> {
     ))
 }
 
-// Two largest Ogg pages (2 * 65,307 bytes). Key recovery reads at most this much: the other formats need less.
-const KEY_PREFIX_LENGTH: u32 = 131_072;
+// Every `fileContent` is read through here first: wider elements would be silently truncated to bytes.
+// Not `instanceof`, which rejects a `Uint8Array` from another realm.
+fn copy_range(content: &JsUint8Array, start: u32, end: u32) -> Result<Vec<u8>, JsValue> {
+    if content.bytes_per_element()?.as_f64() != Some(1.0) {
+        return Err(named_error("InvalidContent", "File content must be a `Uint8Array`."));
+    }
+    content.copy_range_unchecked(start, end)
+}
 
 // Copies only the prefix key recovery reads into wasm memory.
 fn key_from_asset<'a>(
@@ -147,21 +158,22 @@ fn key_from_asset<'a>(
     file_content: &JsUint8Array,
     file_type: InnerFileType,
 ) -> Result<&'a str, JsValue> {
-    let prefix = file_content.copy_range(0, KEY_PREFIX_LENGTH)?;
+    let prefix = copy_range(file_content, 0, file_type.key_prefix_len() as u32)?;
     decrypter.set_key_from_content(&prefix, file_type).map_err(to_js_error)
 }
 
 // Only the header and the 16 encrypted bytes enter wasm memory; the rest is copied on the JS side.
 fn decrypt_with(decrypter: &InnerDecrypter, file_content: &JsUint8Array) -> Result<JsUint8Array, JsValue> {
-    let mut head = file_content.copy_range(0, (HEADER_LENGTH * 2) as u32)?;
+    let mut head = copy_range(file_content, 0, (HEADER_LENGTH * 2) as u32)?;
     let plain = decrypter.decrypt_in_place(&mut head).map_err(to_js_error)?;
-    let out = JsUint8Array::new_copy(&file_content.subarray(HEADER_LENGTH as u32)?);
-    out.set(plain, 0);
+    let out = JsUint8Array::new_copy(&file_content.subarray(HEADER_LENGTH as u32)?)?;
+    out.set(plain, 0)?;
     Ok(out)
 }
 
-/// Checks the plaintext fields of `fileContent` that key recovery does not read. Needs no key. Copies the whole file
-/// into wasm memory, since the M4A box check uses its length.
+/// Checks the plaintext fields of `fileContent` that key recovery does not read. Needs no key.
+///
+/// Copies only the validated prefix into wasm memory (at most 45 bytes for PNG, 288 bytes for M4A, 128 KiB for OGG).
 ///
 /// # Errors
 ///
@@ -173,8 +185,9 @@ pub fn validate_asset_content(
     #[wasm_bindgen(js_name = "fileType", unchecked_param_type = "FileType")] file_type: JsValue,
 ) -> Result<(), JsValue> {
     let file_type = parse_file_type(file_type)?;
-    let whole = file_content.copy_range(0, file_content.length())?;
-    validate_content(&whole, file_type).map_err(to_js_error)
+    let total_len = u64::from(file_content.length()?);
+    let slice = copy_range(file_content, 0, file_type.validate_prefix_len() as u32)?;
+    validate_content_prefix(&slice, total_len, file_type).map_err(to_js_error)
 }
 
 /// Deduces the `FileType` from an encrypted asset's extension (`rpgmvp`, `.rpgmvp`, `png_`, ...), ignoring case and a
@@ -259,22 +272,26 @@ impl Decrypter {
     ///
     /// # Errors
     ///
-    /// Throws if there is no key.
+    /// Throws if there is no key, or `fileContent` is empty.
     pub fn encrypt(
         &self,
         #[wasm_bindgen(js_name = "fileContent")] file_content: &JsUint8Array,
     ) -> Result<JsUint8Array, JsValue> {
         // Only the 16 bytes to encrypt enter wasm memory; the rest is copied on the JS side.
-        let mut head = file_content.copy_range(0, HEADER_LENGTH as u32)?;
+        let mut head = copy_range(file_content, 0, HEADER_LENGTH as u32)?;
         self.inner.encrypt_in_place(&mut head).map_err(to_js_error)?;
+        // Nothing to encrypt, and a header-only file can't be decrypted.
+        if head.is_empty() {
+            return Err(to_js_error(InnerError::UnexpectedEOF));
+        }
         let out_len = file_content
-            .length()
+            .length()?
             .checked_add(HEADER_LENGTH as u32)
             .ok_or_else(|| named_error("Unknown", "File content is too large."))?;
-        let out = JsUint8Array::new_with_length(out_len);
-        out.set(RPGM_HEADER, 0);
-        out.set_array(file_content, HEADER_LENGTH as u32);
-        out.set(&head, HEADER_LENGTH as u32);
+        let out = JsUint8Array::new_with_length(out_len)?;
+        out.set(RPGM_HEADER, 0)?;
+        out.set_array(file_content, HEADER_LENGTH as u32)?;
+        out.set(&head, HEADER_LENGTH as u32)?;
         Ok(out)
     }
 
@@ -289,10 +306,10 @@ impl Decrypter {
     /// Throws if there is no key.
     #[wasm_bindgen(js_name = xorHeader)]
     pub fn xor_header(&self, buffer: &JsUint8Array) -> Result<JsUint8Array, JsValue> {
-        let mut head = buffer.copy_range(0, HEADER_LENGTH as u32)?;
+        let mut head = copy_range(buffer, 0, HEADER_LENGTH as u32)?;
         self.inner.xor_header(&mut head).map_err(to_js_error)?;
-        let out = JsUint8Array::new_copy(buffer);
-        out.set(&head, 0);
+        let out = JsUint8Array::new_copy(buffer)?;
+        out.set(&head, 0)?;
         Ok(out)
     }
 }

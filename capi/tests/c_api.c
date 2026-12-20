@@ -13,7 +13,14 @@
         } \
     } while (0)
 
+static RPGMASD_NORETURN void test_panic_handler(void) {
+    abort();
+}
+
 int main(void) {
+    rpgmasd_set_panic_handler(test_panic_handler);
+    rpgmasd_set_panic_handler(NULL);
+
     // The storage is only as big and as aligned as the header says the decrypter needs.
     _Alignas(RPGMASD_DECRYPTER_ALIGN) unsigned char storage[RPGMASD_DECRYPTER_SIZE];
     RpgmasdDecrypter* decrypter = (RpgmasdDecrypter*)storage;
@@ -60,6 +67,14 @@ int main(void) {
     );
     CHECK(file_len == RPGMASD_HEADER_LENGTH + sizeof plain);
     CHECK(memcmp(file, header, RPGMASD_HEADER_LENGTH) == 0);
+    // `plain` has filler bytes in IHDR, so content validation rejects it; setting valid IHDR fields passes.
+    CHECK(rpgmasd_validate_content(NULL, 0, RPGMASD_FILE_TYPE_PNG) == RPGMASD_STATUS_NULL_ARGUMENT);
+    CHECK(rpgmasd_validate_content(file, file_len, RPGMASD_FILE_TYPE_PNG) == RPGMASD_STATUS_INVALID_CONTENT);
+    unsigned char valid_png[RPGMASD_HEADER_LENGTH + sizeof plain];
+    memcpy(valid_png, file, file_len);
+    static const unsigned char valid_ihdr[5] = { 8, 6, 0, 0, 0 };
+    memcpy(valid_png + RPGMASD_HEADER_LENGTH + 24, valid_ihdr, sizeof valid_ihdr);
+    CHECK(rpgmasd_validate_content(valid_png, file_len, RPGMASD_FILE_TYPE_PNG) == RPGMASD_STATUS_OK);
 
     // Decryption takes the whole file; the plaintext is valid from offset RPGMASD_HEADER_LENGTH on.
     unsigned char decrypted[RPGMASD_HEADER_LENGTH + sizeof plain];
